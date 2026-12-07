@@ -44,6 +44,8 @@ async def init_tables():
 
 # CORS configuration
 origins = [
+    "https://chatup.fi",
+    "https://www.chatup.fi",
     "http://localhost:5173",
     "http://127.0.0.1:5173",
     "http://localhost:3000",

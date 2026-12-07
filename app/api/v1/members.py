@@ -502,8 +502,8 @@ async def get_my_digital_membership_card(
 
         sig = generate_qr_signature(str(current_user.id), club_id_str)
         card_serial = f"{serial_prefix}-{str(current_user.id)[:8].upper()}"
-        verification_url = f"https://chatup-frontend-steel.vercel.app/verify-member?uid={current_user.id}&tid={club_id_str}&sig={sig}"
-
+        #verification_url = f"https://chatup-frontend-steel.vercel.app/verify-member?uid={current_user.id}&tid={club_id_str}&sig={sig}"
+        verification_url = f"https://chatup.fi/verify-member?uid={current_user.id}&tid={club_id_str}&sig={sig}"
         role_str = (
             current_user.role.value
             if hasattr(current_user.role, "value")
