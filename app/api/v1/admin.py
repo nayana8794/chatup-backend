@@ -69,6 +69,19 @@ class PlatformPricingSettings(BaseModel):
     platform_currency: str = "EUR"
 
 
+class PublicPricingResponse(BaseModel):
+    per_member_monthly_eur: float
+    per_member_yearly_eur: float
+    club_executive_monthly_eur: float
+    club_executive_yearly_eur: float
+    association_pro_monthly_eur: float
+    association_pro_yearly_eur: float
+    district_bundle_yearly_eur: float
+    one_time_setup_fee_eur: float
+    waive_setup_fee_on_yearly: bool
+    default_trial_days: int
+
+
 # In-memory platform settings initialized with defaults
 global_platform_settings = PlatformPricingSettings()
 
@@ -173,6 +186,23 @@ class RecordClubPaymentRequest(BaseModel):
 
 
 # ================= GLOBAL PLATFORM PRICING SETTINGS =================
+@router.get("/public-pricing", response_model=PublicPricingResponse)
+async def get_public_pricing():
+    """Public read-only pricing endpoint for the commercial landing website (excludes private banking info)."""
+    return PublicPricingResponse(
+        per_member_monthly_eur=global_platform_settings.per_member_monthly_eur,
+        per_member_yearly_eur=global_platform_settings.per_member_yearly_eur,
+        club_executive_monthly_eur=global_platform_settings.club_executive_monthly_eur,
+        club_executive_yearly_eur=global_platform_settings.club_executive_yearly_eur,
+        association_pro_monthly_eur=global_platform_settings.association_pro_monthly_eur,
+        association_pro_yearly_eur=global_platform_settings.association_pro_yearly_eur,
+        district_bundle_yearly_eur=global_platform_settings.district_bundle_yearly_eur,
+        one_time_setup_fee_eur=global_platform_settings.one_time_setup_fee_eur,
+        waive_setup_fee_on_yearly=global_platform_settings.waive_setup_fee_on_yearly,
+        default_trial_days=global_platform_settings.default_trial_days,
+    )
+
+
 @router.get("/pricing-config", response_model=PlatformPricingSettings)
 async def get_platform_pricing_settings(
     _: User = Depends(verify_super_admin),
