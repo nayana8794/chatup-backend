@@ -182,3 +182,4 @@ class CalendarUnifiedItem(BaseModel):
     # Permission flags for UI
     can_edit: bool = False
     can_move: bool = False
+    can_delete: bool = False

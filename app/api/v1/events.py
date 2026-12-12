@@ -28,7 +28,7 @@ EVENT_MANAGERS = [
     UserRole.PLANNER,
     UserRole.VICE_PLANNER,
 ]
-
+PAST_EVENT_DELETE_ROLES = {"SUPER_ADMIN", "PRESIDENT", "VICE_PRESIDENT"}
 @router.get("", response_model=List[EventResponse])
 async def list_club_events(
     current_user: User = Depends(get_current_user),
@@ -442,12 +442,33 @@ async def delete_event(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    if current_user.role not in EVENT_MANAGERS:
+    role_str = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
+    if current_user.role not in EVENT_MANAGERS and role_str not in PAST_EVENT_DELETE_ROLES:
         raise HTTPException(status_code=403, detail="Permission denied to delete events")
 
     event = (await db.execute(select(Event).where(Event.id == event_id))).scalar_one_or_none()
     if not event:
         raise HTTPException(status_code=404, detail="Event not found")
+
+    if role_str != "SUPER_ADMIN" and event.tenant_id != current_user.tenant_id:
+        raise HTTPException(status_code=403, detail="Forbidden: event belongs to another club")
+
+    now = datetime.utcnow().replace(tzinfo=None)
+    effective_end = event.end_time or event.start_time
+    is_finished = effective_end <= now
+
+    if is_finished:
+        if role_str not in PAST_EVENT_DELETE_ROLES:
+            raise HTTPException(
+                status_code=403,
+                detail="Special authorization (President or Vice President) is required to delete finished events",
+            )
+    else:
+        if current_user.role not in EVENT_MANAGERS:
+            raise HTTPException(
+                status_code=403,
+                detail="Only authorized event planners or officers can delete future planned events",
+            )
 
     tenant_id = event.tenant_id
     await db.delete(event)
