@@ -11,6 +11,7 @@ from app.core.config import settings
 
 # Ensure models are imported so Base.metadata knows about them
 import app.models.event_proposal
+import app.models.calendar_entry
 
 # Router Imports
 from app.api.v1.auth import router as auth_router
@@ -19,6 +20,7 @@ from app.api.v1.admin import router as admin_router
 from app.api.v1.meeting_minutes import router as mom_router
 from app.api.v1.chat import router as chat_router
 from app.api.v1.events import router as events_router
+from app.api.v1.calendar import router as calendar_router
 from app.api.v1.financial import router as financial_router
 from app.api.v1.calling import router as calling_router
 from app.api.v1.social import router as social_router
@@ -36,7 +38,7 @@ app = FastAPI(
     description="SaaS Backend for Community Clubs",
 )
 
-# Startup event to ensure event_proposals table exists in Neon PostgreSQL
+# Startup event to ensure tables exist in Neon PostgreSQL
 @app.on_event("startup")
 async def init_tables():
     async with engine.begin() as conn:
@@ -73,6 +75,7 @@ app.include_router(admin_router, prefix="/api/v1")
 app.include_router(mom_router, prefix="/api/v1")
 app.include_router(chat_router, prefix="/api/v1")
 app.include_router(events_router, prefix="/api/v1")
+app.include_router(calendar_router, prefix="/api/v1")
 app.include_router(financial_router, prefix="/api/v1")
 app.include_router(calling_router, prefix="/api/v1")
 app.include_router(social_router, prefix="/api/v1")
