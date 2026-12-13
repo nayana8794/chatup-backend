@@ -1,6 +1,6 @@
 # chatup/backend/app/api/v1/calling.py
 import uuid
-from typing import Dict, Optional, Set
+from typing import Dict, List, Optional, Set
 from datetime import datetime
 from pydantic import BaseModel
 from fastapi import (
@@ -38,6 +38,7 @@ CALL_HOST_ROLES = [
     "VICE_SECRETARY",
     "PLANNER",
     "VICE_PLANNER",
+    "TREASURER",
 ]
 
 
@@ -45,6 +46,8 @@ class InitiateCallRequest(BaseModel):
     room_id: str
     call_type: str = "video"
     target_user_id: Optional[uuid.UUID] = None
+    target_user_ids: Optional[List[uuid.UUID]] = None
+    meeting_title: Optional[str] = None
 
 
 class DeclineCallRequest(BaseModel):
@@ -62,6 +65,15 @@ class ActiveCallStatusResponse(BaseModel):
     caller_name: Optional[str] = None
     participant_count: int = 0
     call_type: str = "video"
+    is_selected_group: bool = False
+    meeting_title: Optional[str] = None
+
+
+def _is_user_allowed_in_room(meta: dict, user_id_str: str) -> bool:
+    allowed: Optional[Set[str]] = meta.get("allowed_user_ids")
+    if allowed is None:
+        return True
+    return user_id_str.lower() in allowed
 
 
 @router.get("/active", response_model=ActiveCallStatusResponse)
@@ -69,43 +81,66 @@ class ActiveCallStatusResponse(BaseModel):
 async def get_active_club_call(
     current_user: User = Depends(get_current_user),
 ):
-    """Checks whether an active virtual conference or group call is ongoing in the user's club."""
+    """Checks whether an active virtual conference or selected group call is ongoing for the current user."""
     if not current_user.tenant_id:
         return ActiveCallStatusResponse(is_active=False)
 
     tenant_id_str = str(current_user.tenant_id).lower()
+    my_uid_str = str(current_user.id).lower()
     default_room_id = f"club-meeting-{tenant_id_str}"
 
     active_room = None
     participant_count = 0
     caller_name = None
     call_type = "video"
+    is_selected_group = False
+    meeting_title = None
 
-    # 1. Inspect live WebSockets in default club room or any tenant call room
+    # 1. Inspect live WebSockets in tenant call rooms accessible to this user
     for r_key, conns in call_rooms.items():
-        if tenant_id_str in r_key and len(conns) > 0:
-            active_room = r_key
-            participant_count = len(conns)
-            meta = call_room_meta.get(r_key, {})
-            call_type = meta.get("call_type", "video")
+        meta = call_room_meta.get(r_key, {})
+        belongs_to_tenant = tenant_id_str in r_key or meta.get("tenant_id") == tenant_id_str
+        if not belongs_to_tenant or len(conns) == 0:
+            continue
+        if not _is_user_allowed_in_room(meta, my_uid_str):
+            continue
 
-            # Extract host or first peer name
-            for p in conns.values():
-                if p.get("is_host"):
-                    caller_name = p.get("user_name")
-                    break
-            if not caller_name and conns:
-                caller_name = list(conns.values())[0].get("user_name")
-            break
+        active_room = r_key
+        participant_count = len(conns)
+        call_type = meta.get("call_type", "video")
+        is_selected_group = bool(meta.get("is_selected_group", False))
+        meeting_title = meta.get("meeting_title")
+
+        for p in conns.values():
+            if p.get("is_host"):
+                caller_name = p.get("user_name")
+                break
+        if not caller_name and conns:
+            caller_name = list(conns.values())[0].get("user_name")
+        break
 
     # 2. Check ringing/initiated session window if peers haven't connected yet
-    if not active_room and default_room_id in active_call_sessions:
-        sess = active_call_sessions[default_room_id]
-        created_at = sess.get("created_at")
-        if created_at and (datetime.utcnow().replace(tzinfo=None) - created_at).total_seconds() < 120:
-            active_room = default_room_id
-            caller_name = sess.get("caller_name")
-            call_type = sess.get("call_type", "video")
+    if not active_room:
+        for r_key, sess in active_call_sessions.items():
+            meta = call_room_meta.get(r_key, {})
+            belongs_to_tenant = (
+                r_key == default_room_id
+                or tenant_id_str in r_key
+                or meta.get("tenant_id") == tenant_id_str
+            )
+            if not belongs_to_tenant:
+                continue
+            if not _is_user_allowed_in_room(meta, my_uid_str):
+                continue
+
+            created_at = sess.get("created_at")
+            if created_at and (datetime.utcnow().replace(tzinfo=None) - created_at).total_seconds() < 120:
+                active_room = r_key
+                caller_name = sess.get("caller_name")
+                call_type = sess.get("call_type", "video")
+                is_selected_group = bool(meta.get("is_selected_group", False))
+                meeting_title = meta.get("meeting_title")
+                break
 
     return ActiveCallStatusResponse(
         is_active=bool(active_room),
@@ -113,6 +148,8 @@ async def get_active_club_call(
         caller_name=caller_name,
         participant_count=participant_count,
         call_type=call_type,
+        is_selected_group=is_selected_group,
+        meeting_title=meeting_title,
     )
 
 
@@ -150,39 +187,88 @@ async def initiate_call(
         raise HTTPException(status_code=400, detail="User does not belong to a club")
 
     role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
-    if not req.target_user_id and role_val not in CALL_HOST_ROLES:
+    selected_ids: List[uuid.UUID] = []
+    if req.target_user_ids:
+        seen_ids: Set[uuid.UUID] = set()
+        for uid in req.target_user_ids:
+            if uid != current_user.id and uid not in seen_ids:
+                seen_ids.add(uid)
+                selected_ids.append(uid)
+
+    is_selected_group = len(selected_ids) > 0
+    is_direct = bool(req.target_user_id and not is_selected_group)
+
+    if not is_direct and not is_selected_group and role_val not in CALL_HOST_ROLES:
         raise HTTPException(
             status_code=403,
-            detail="Only President or Club Officers can initiate club conference meetings",
+            detail="Only President or Club Officers can initiate club-wide conference meetings",
         )
 
     tenant_id_str = str(current_user.tenant_id).lower()
     r_key = str(req.room_id).lower()
     clean_call_type = req.call_type.lower()
 
+    # Validate selected group members belong to the same tenant
+    if is_selected_group:
+        valid_members = (
+            await db.execute(
+                select(User.id).where(
+                    User.tenant_id == current_user.tenant_id,
+                    User.id.in_(selected_ids),
+                    User.is_active == True,
+                )
+            )
+        ).scalars().all()
+        selected_ids = list(valid_members)
+        if not selected_ids:
+            raise HTTPException(status_code=400, detail="No valid active club members selected")
+
+    target_user_name = None
+    if is_direct and req.target_user_id:
+        target_user = (
+            await db.execute(
+                select(User).where(
+                    User.id == req.target_user_id,
+                    User.tenant_id == current_user.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not target_user:
+            raise HTTPException(status_code=404, detail="Target user not found in your club")
+        target_user_name = target_user.full_name
+
+    # Build or extend room metadata cleanly (supports ringing an absent member into an active room)
     if r_key not in call_room_meta:
+        allowed_set: Optional[Set[str]] = None
+        if is_direct and req.target_user_id:
+            allowed_set = {str(current_user.id).lower(), str(req.target_user_id).lower()}
+        elif is_selected_group:
+            allowed_set = {str(current_user.id).lower(), *[str(uid).lower() for uid in selected_ids]}
+
         call_room_meta[r_key] = {
             "call_type": clean_call_type,
             "host_id": str(current_user.id),
-            "is_direct": bool(req.target_user_id),
+            "tenant_id": tenant_id_str,
+            "is_direct": is_direct,
+            "is_selected_group": is_selected_group,
+            "allowed_user_ids": allowed_set,
+            "meeting_title": req.meeting_title,
         }
     else:
         clean_call_type = call_room_meta[r_key].get("call_type", clean_call_type)
-
-    target_user_name = None
-    if req.target_user_id:
-        target_user = (
-            await db.execute(select(User).where(User.id == req.target_user_id))
-        ).scalar_one_or_none()
-        if not target_user:
-            raise HTTPException(status_code=404, detail="Target user not found")
-        target_user_name = target_user.full_name
+        existing_allowed: Optional[Set[str]] = call_room_meta[r_key].get("allowed_user_ids")
+        if existing_allowed is not None:
+            if req.target_user_id:
+                existing_allowed.add(str(req.target_user_id).lower())
+            for uid in selected_ids:
+                existing_allowed.add(str(uid).lower())
 
     active_call_sessions[r_key] = {
         "caller_id": current_user.id,
         "caller_name": current_user.full_name,
         "call_type": clean_call_type,
-        "target_user_id": req.target_user_id,
+        "target_user_id": req.target_user_id if is_direct else None,
+        "target_user_ids": selected_ids if is_selected_group else [],
         "answered_user_ids": set(),
         "created_at": datetime.utcnow().replace(tzinfo=None),
     }
@@ -194,8 +280,11 @@ async def initiate_call(
         "caller_name": current_user.full_name,
         "caller_role": role_val,
         "call_type": clean_call_type,
-        "is_direct": bool(req.target_user_id),
-        "target_user_id": str(req.target_user_id) if req.target_user_id else None,
+        "is_direct": is_direct,
+        "is_selected_group": is_selected_group,
+        "meeting_title": req.meeting_title or call_room_meta[r_key].get("meeting_title"),
+        "target_user_id": str(req.target_user_id) if is_direct and req.target_user_id else None,
+        "target_user_ids": [str(uid) for uid in selected_ids] if is_selected_group else None,
         "target_user_name": target_user_name,
     }
 
@@ -205,12 +294,29 @@ async def initiate_call(
     # 2. Universal iOS / Android Web Push Dispatch
     call_url = f"/calling?room={req.room_id}&type={clean_call_type}&autoJoin=true"
 
-    if req.target_user_id:
+    if is_direct and req.target_user_id:
         background_tasks.add_task(
             dispatch_push_to_users,
             user_ids=[req.target_user_id],
             title=f"📞 Incoming {clean_call_type.capitalize()} Call",
             body=f"{current_user.full_name} is calling you...",
+            url=call_url,
+            tag=f"call-{r_key}",
+            badge_count=1,
+            data={
+                "type": "INCOMING_CALL",
+                "room_id": req.room_id,
+                "call_type": clean_call_type,
+                "caller_name": current_user.full_name,
+            },
+        )
+    elif is_selected_group:
+        title_label = req.meeting_title or "Selected Group Meeting"
+        background_tasks.add_task(
+            dispatch_push_to_users,
+            user_ids=selected_ids,
+            title=f"👥 {title_label}",
+            body=f"{current_user.full_name} invited you to a {clean_call_type} call. Tap to join.",
             url=call_url,
             tag=f"call-{r_key}",
             badge_count=1,
@@ -248,7 +354,12 @@ async def initiate_call(
                 },
             )
 
-    return {"status": "ringing", "room_id": req.room_id, "call_type": clean_call_type}
+    return {
+        "status": "ringing",
+        "room_id": req.room_id,
+        "call_type": clean_call_type,
+        "invited_count": 1 if is_direct else len(selected_ids) if is_selected_group else None,
+    }
 
 
 @router.post("/decline")
@@ -353,9 +464,14 @@ async def webrtc_signaling_endpoint(
         user_role = user.role.value if hasattr(user.role, "value") else str(user.role)
         tenant_id_str = str(user.tenant_id).lower() if user.tenant_id else None
 
+    r_key = str(room_id).lower()
+    meta = call_room_meta.get(r_key, {})
+    if not _is_user_allowed_in_room(meta, str(user_id).lower()):
+        await websocket.close(code=1008)
+        return
+
     await websocket.accept()
 
-    r_key = str(room_id).lower()
     first_peer = False
     if r_key not in call_rooms:
         call_rooms[r_key] = {}
@@ -364,8 +480,7 @@ async def webrtc_signaling_endpoint(
     if r_key in active_call_sessions:
         active_call_sessions[r_key]["answered_user_ids"].add(str(user_id).lower())
 
-    is_host = user_role in CALL_HOST_ROLES
-    meta = call_room_meta.get(r_key, {})
+    is_host = user_role in CALL_HOST_ROLES or meta.get("host_id") == str(user_id)
     room_call_type = meta.get("call_type", "video")
 
     # Notify tenant that meeting is live when first peer enters
@@ -491,7 +606,9 @@ async def webrtc_signaling_endpoint(
     except (WebSocketDisconnect, Exception):
         pass
     finally:
-        was_host_leaving = is_host and "club-meeting" in r_key
+        was_host_leaving = is_host and (
+            "club-meeting" in r_key or "group-meeting" in r_key or "event-call" in r_key
+        )
 
         if r_key in call_rooms:
             call_rooms[r_key].pop(websocket, None)
@@ -501,7 +618,7 @@ async def webrtc_signaling_endpoint(
                     try:
                         await conn.send_json({
                             "type": "meeting-ended-by-host",
-                            "message": "The President has left. The meeting has ended.",
+                            "message": "The Host has left. The meeting has ended.",
                         })
                     except Exception:
                         pass

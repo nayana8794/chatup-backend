@@ -102,6 +102,22 @@ class CalendarMeetingRSVPRequest(BaseModel):
     status: Literal["GOING", "MAYBE", "DECLINED"]
 
 
+class EventCallConfigRequest(BaseModel):
+    use_builtin_video: bool = False
+    video_room_id: Optional[str] = None
+    invited_user_ids: List[str] = Field(default_factory=list)
+
+
+class EventCallConfigResponse(BaseModel):
+    event_id: uuid.UUID
+    use_builtin_video: bool = False
+    video_room_id: Optional[str] = None
+    invited_user_ids: List[str] = []
+
+    class Config:
+        from_attributes = True
+
+
 class CalendarEntryResponse(BaseModel):
     id: uuid.UUID
     tenant_id: uuid.UUID
@@ -158,6 +174,7 @@ class CalendarUnifiedItem(BaseModel):
     recurrence_count: Optional[int] = None
     is_recurring_instance: bool = False
     reminders_minutes: List[int] = []
+    attendee_user_ids: List[str] = []
     status: str = "CONFIRMED"
     organizer_name: Optional[str] = None
 

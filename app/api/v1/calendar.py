@@ -6,12 +6,12 @@ from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, and_, or_, func
+from sqlalchemy import select, and_, func
 
 from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.ws_manager import manager
-from app.models.calendar_entry import CalendarEntry
+from app.models.calendar_entry import CalendarEntry, EventCallConfig
 from app.models.event import Event, EventRSVP, RSVPStatus
 from app.models.event_proposal import EventProposal, ProposalStatus
 from app.models.meeting_minute import MeetingMinute, MinuteStatus
@@ -21,6 +21,8 @@ from app.schemas.calendar import (
     CalendarEntryUpdateRequest,
     CalendarMoveRequest,
     CalendarMeetingRSVPRequest,
+    EventCallConfigRequest,
+    EventCallConfigResponse,
     CalendarEntryResponse,
     CalendarUnifiedItem,
     CalendarSourceType,
@@ -28,7 +30,7 @@ from app.schemas.calendar import (
     RecurrenceRule,
 )
 
-router = APIRouter(prefix="/calendar", tags=["Unified Google-Style Calendar"])
+router = APIRouter(prefix="/calendar", tags=["Unified ChatUp Calendar"])
 
 CALENDAR_MANAGERS = {
     "SUPER_ADMIN",
@@ -47,6 +49,13 @@ EVENT_MANAGERS = {
     "VICE_PRESIDENT",
     "PLANNER",
     "VICE_PLANNER",
+}
+
+# Special elevated authorization for deleting finished/historical club records
+PAST_DELETE_AUTHORIZED_ROLES = {
+    "SUPER_ADMIN",
+    "PRESIDENT",
+    "VICE_PRESIDENT",
 }
 
 MOM_MANAGERS = {
@@ -96,6 +105,13 @@ def _to_naive_utc(dt: Optional[datetime]) -> Optional[datetime]:
     if dt.tzinfo is not None:
         return dt.astimezone(timezone.utc).replace(tzinfo=None)
     return dt
+
+
+def _is_entry_finished(start_dt: datetime, end_dt: Optional[datetime], all_day: bool, now: datetime) -> bool:
+    effective_end = end_dt or start_dt
+    if all_day and not end_dt:
+        effective_end = start_dt.replace(hour=23, minute=59, second=59)
+    return effective_end <= now
 
 
 def _add_months(dt: datetime, months: int) -> datetime:
@@ -201,6 +217,26 @@ def _build_entry_response(entry: CalendarEntry, creator_name: Optional[str]) -> 
     )
 
 
+def _resolve_meeting_room_id(
+    entry_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    use_builtin_video: bool,
+    requested_room_id: Optional[str],
+    attendee_user_ids: List[str],
+    visibility: str,
+) -> Optional[str]:
+    if not use_builtin_video:
+        return None
+    if requested_room_id and requested_room_id.strip():
+        return requested_room_id.strip()
+    if len(attendee_user_ids) > 0 or visibility in {
+        CalendarVisibility.BOARD_ONLY.value,
+        CalendarVisibility.PRIVATE.value,
+    }:
+        return f"group-meeting-{str(entry_id).lower()}"
+    return f"club-meeting-{str(tenant_id).lower()}"
+
+
 async def _notify_calendar_sync(tenant_id: Optional[uuid.UUID], event_type: str, data: Optional[dict] = None):
     if not tenant_id:
         return
@@ -220,7 +256,7 @@ async def get_unified_calendar_feed(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Returns a unified Google Calendar feed combining Club Events, Planned Meetings, Proposals, and MOMs."""
+    """Returns a unified ChatUp Calendar feed combining Club Events, Planned Meetings, Proposals, and MOMs."""
     now = datetime.utcnow().replace(tzinfo=None)
     range_start = _to_naive_utc(start) or (now - timedelta(days=45))
     range_end = _to_naive_utc(end) or (now + timedelta(days=180))
@@ -230,12 +266,13 @@ async def get_unified_calendar_feed(
     is_board = role in BOARD_ROLES
     can_manage_events = role in EVENT_MANAGERS
     can_manage_calendar = role in CALENDAR_MANAGERS
+    can_delete_past = role in PAST_DELETE_AUTHORIZED_ROLES
     can_manage_mom = role in MOM_MANAGERS
     my_uid_str = str(current_user.id).lower()
 
     items: List[CalendarUnifiedItem] = []
 
-    # 1. Aggregate Existing Club Events + RSVPs (single batch query for RSVPs)
+    # 1. Aggregate Existing Club Events + RSVPs + EventCallConfig
     ev_query = (
         select(Event, User.full_name.label("planner_name"))
         .outerjoin(User, Event.planner_id == User.id)
@@ -256,6 +293,8 @@ async def get_unified_calendar_feed(
     event_ids = [ev.id for ev, _ in ev_rows]
 
     rsvp_map: Dict[uuid.UUID, List[EventRSVP]] = {}
+    call_cfg_map: Dict[uuid.UUID, EventCallConfig] = {}
+
     if event_ids:
         all_rsvps = (
             await db.execute(select(EventRSVP).where(EventRSVP.event_id.in_(event_ids)))
@@ -263,8 +302,18 @@ async def get_unified_calendar_feed(
         for r in all_rsvps:
             rsvp_map.setdefault(r.event_id, []).append(r)
 
+        try:
+            all_cfgs = (
+                await db.execute(select(EventCallConfig).where(EventCallConfig.event_id.in_(event_ids)))
+            ).scalars().all()
+            for cfg in all_cfgs:
+                call_cfg_map[cfg.event_id] = cfg
+        except Exception:
+            pass
+
     for ev, planner_name in ev_rows:
         rsvps = rsvp_map.get(ev.id, [])
+        cfg = call_cfg_map.get(ev.id)
         going = sum(1 for r in rsvps if r.status == RSVPStatus.GOING)
         maybe = sum(1 for r in rsvps if r.status == RSVPStatus.MAYBE)
         declined = sum(1 for r in rsvps if r.status == RSVPStatus.DECLINED)
@@ -287,6 +336,9 @@ async def get_unified_calendar_feed(
             )
 
         ev_cat = ev.event_type.value if hasattr(ev.event_type, "value") else str(ev.event_type)
+        is_future = ev.start_time > now
+        is_finished = (ev.end_time or ev.start_time) <= now
+
         items.append(
             CalendarUnifiedItem(
                 id=str(ev.id),
@@ -302,12 +354,13 @@ async def get_unified_calendar_feed(
                 location=ev.location,
                 is_online=bool(ev.is_online),
                 meeting_link=ev.meeting_link,
-                use_builtin_video=False,
-                video_room_id=None,
+                use_builtin_video=bool(cfg.use_builtin_video) if cfg else False,
+                video_room_id=cfg.video_room_id if cfg else None,
                 visibility="CLUB_ALL",
                 recurrence_rule="NONE",
                 is_recurring_instance=False,
                 reminders_minutes=[30],
+                attendee_user_ids=list(cfg.invited_user_ids or []) if cfg else [],
                 status="CONFIRMED",
                 organizer_name=planner_name,
                 allows_guests=bool(ev.allows_guests),
@@ -319,8 +372,9 @@ async def get_unified_calendar_feed(
                 my_rsvp=user_rsvp.status.value if user_rsvp else None,
                 my_guest_count=user_rsvp.guest_count if user_rsvp else 0,
                 my_duty_shift_id=user_rsvp.duty_shift_id if user_rsvp else None,
-                can_edit=can_manage_events and ev.start_time > now,
-                can_move=can_manage_events,
+                can_edit=can_manage_events and is_future,
+                can_move=can_manage_events and is_future,
+                can_delete=can_delete_past if is_finished else can_manage_events,
             )
         )
 
@@ -337,7 +391,6 @@ async def get_unified_calendar_feed(
 
     cal_rows = (await db.execute(cal_query.order_by(CalendarEntry.start_time.asc()))).all()
     for entry, creator_name in cal_rows:
-        # Enforce visibility / confidentiality rules
         if entry.visibility == CalendarVisibility.PRIVATE.value and entry.creator_id != current_user.id and not is_super:
             continue
         if entry.visibility == CalendarVisibility.BOARD_ONLY.value and not is_board:
@@ -354,11 +407,21 @@ async def get_unified_calendar_feed(
         my_resp = responses.get(my_uid_str)
 
         is_owner_private = entry.visibility == CalendarVisibility.PRIVATE.value and entry.creator_id == current_user.id
-        can_edit_entry = is_super or is_owner_private or (can_manage_calendar and entry.visibility != CalendarVisibility.PRIVATE.value)
+        has_future_manage_perm = is_super or is_owner_private or (can_manage_calendar and entry.visibility != CalendarVisibility.PRIVATE.value)
+        has_past_delete_perm = is_super or is_owner_private or (can_delete_past and entry.visibility != CalendarVisibility.PRIVATE.value)
 
         color = entry.color_hex or DEFAULT_COLORS.get(entry.entry_category, "#1E88E5")
+        master_is_finished = _is_entry_finished(entry.start_time, entry.end_time, bool(entry.all_day), now)
+        entry_attendees = list(entry.attendee_user_ids or [])
 
         for idx, (occ_start, occ_end, is_rec) in enumerate(occurrences):
+            occ_is_finished = _is_entry_finished(occ_start, occ_end, bool(entry.all_day), now)
+            occ_is_future = not occ_is_finished
+
+            can_move_occ = has_future_manage_perm and occ_is_future and (not is_rec or not master_is_finished)
+            can_edit_occ = has_future_manage_perm and (not master_is_finished)
+            can_delete_occ = has_past_delete_perm if master_is_finished else has_future_manage_perm
+
             items.append(
                 CalendarUnifiedItem(
                     id=f"{entry.id}__{idx}" if is_rec else str(entry.id),
@@ -382,6 +445,7 @@ async def get_unified_calendar_feed(
                     recurrence_count=entry.recurrence_count,
                     is_recurring_instance=is_rec,
                     reminders_minutes=list(entry.reminders_minutes or []),
+                    attendee_user_ids=entry_attendees,
                     status=entry.status,
                     organizer_name=creator_name,
                     going_count=going,
@@ -389,8 +453,9 @@ async def get_unified_calendar_feed(
                     declined_count=declined,
                     my_rsvp=my_resp,
                     linked_minute_id=str(entry.linked_minute_id) if entry.linked_minute_id else None,
-                    can_edit=can_edit_entry,
-                    can_move=can_edit_entry,
+                    can_edit=can_edit_occ,
+                    can_move=can_move_occ,
+                    can_delete=can_delete_occ,
                 )
             )
 
@@ -432,6 +497,7 @@ async def get_unified_calendar_feed(
                         estimated_budget=p.estimated_budget,
                         can_edit=False,
                         can_move=False,
+                        can_delete=False,
                     )
                 )
         except Exception:
@@ -478,6 +544,7 @@ async def get_unified_calendar_feed(
                         linked_minute_id=str(minute.id),
                         can_edit=False,
                         can_move=False,
+                        can_delete=False,
                     )
                 )
         except Exception:
@@ -485,6 +552,92 @@ async def get_unified_calendar_feed(
 
     items.sort(key=lambda x: x.start_time)
     return items
+
+
+@router.get("/events/call-configs", response_model=List[EventCallConfigResponse])
+async def list_event_call_configs(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    query = select(EventCallConfig)
+    if _role_str(current_user) != "SUPER_ADMIN":
+        if not current_user.tenant_id:
+            return []
+        query = query.where(EventCallConfig.tenant_id == current_user.tenant_id)
+
+    configs = (await db.execute(query)).scalars().all()
+    return [
+        EventCallConfigResponse(
+            event_id=c.event_id,
+            use_builtin_video=bool(c.use_builtin_video),
+            video_room_id=c.video_room_id,
+            invited_user_ids=list(c.invited_user_ids or []),
+        )
+        for c in configs
+    ]
+
+
+@router.put("/events/{event_id}/call-config", response_model=EventCallConfigResponse)
+async def upsert_event_call_config(
+    event_id: uuid.UUID,
+    payload: EventCallConfigRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    role = _role_str(current_user)
+    if role not in EVENT_MANAGERS:
+        raise HTTPException(status_code=403, detail="Permission denied to configure event video calls")
+
+    event = (await db.execute(select(Event).where(Event.id == event_id))).scalar_one_or_none()
+    if not event:
+        raise HTTPException(status_code=404, detail="Event not found")
+
+    if role != "SUPER_ADMIN" and event.tenant_id != current_user.tenant_id:
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    room_id = payload.video_room_id.strip() if payload.video_room_id else None
+    if payload.use_builtin_video and not room_id:
+        room_id = f"event-call-{str(event.id).lower()}"
+
+    clean_invited = list(dict.fromkeys([str(uid).strip() for uid in (payload.invited_user_ids or []) if str(uid).strip()]))
+
+    existing = (
+        await db.execute(select(EventCallConfig).where(EventCallConfig.event_id == event_id))
+    ).scalar_one_or_none()
+
+    now = datetime.utcnow().replace(tzinfo=None)
+    if existing:
+        existing.use_builtin_video = payload.use_builtin_video
+        existing.video_room_id = room_id if payload.use_builtin_video else None
+        existing.invited_user_ids = clean_invited
+        existing.updated_at = now
+        cfg = existing
+    else:
+        cfg = EventCallConfig(
+            event_id=event.id,
+            tenant_id=event.tenant_id,
+            use_builtin_video=payload.use_builtin_video,
+            video_room_id=room_id if payload.use_builtin_video else None,
+            invited_user_ids=clean_invited,
+            updated_at=now,
+        )
+        db.add(cfg)
+
+    await db.commit()
+    await db.refresh(cfg)
+
+    await _notify_calendar_sync(
+        event.tenant_id,
+        "EVENT_UPDATED",
+        {"event_id": str(event.id), "title": event.title},
+    )
+
+    return EventCallConfigResponse(
+        event_id=cfg.event_id,
+        use_builtin_video=bool(cfg.use_builtin_video),
+        video_room_id=cfg.video_room_id,
+        invited_user_ids=list(cfg.invited_user_ids or []),
+    )
 
 
 @router.get("/entries", response_model=List[CalendarEntryResponse])
@@ -542,15 +695,23 @@ async def create_calendar_entry(
     if end_clean and start_clean and end_clean < start_clean:
         raise HTTPException(status_code=400, detail="End time cannot be earlier than start time")
 
-    video_room = payload.video_room_id
-    if payload.use_builtin_video and not video_room:
-        video_room = f"club-meeting-{str(current_user.tenant_id).lower()}"
+    entry_id = uuid.uuid4()
+    clean_attendees = list(dict.fromkeys([str(uid).strip() for uid in (payload.attendee_user_ids or []) if str(uid).strip()]))
+
+    video_room = _resolve_meeting_room_id(
+        entry_id=entry_id,
+        tenant_id=current_user.tenant_id,
+        use_builtin_video=payload.use_builtin_video,
+        requested_room_id=payload.video_room_id,
+        attendee_user_ids=clean_attendees,
+        visibility=payload.visibility.value,
+    )
 
     now = datetime.utcnow().replace(tzinfo=None)
     my_uid = str(current_user.id).lower()
 
     new_entry = CalendarEntry(
-        id=uuid.uuid4(),
+        id=entry_id,
         tenant_id=current_user.tenant_id,
         creator_id=current_user.id,
         title=payload.title.strip(),
@@ -570,7 +731,7 @@ async def create_calendar_entry(
         recurrence_until=until_clean,
         recurrence_count=payload.recurrence_count,
         reminders_minutes=payload.reminders_minutes or [],
-        attendee_user_ids=payload.attendee_user_ids or [],
+        attendee_user_ids=clean_attendees,
         attendee_responses={my_uid: "GOING"},
         linked_event_id=payload.linked_event_id,
         linked_minute_id=payload.linked_minute_id,
@@ -613,6 +774,10 @@ async def update_calendar_entry(
     if not is_super and not is_private_owner and role not in CALENDAR_MANAGERS:
         raise HTTPException(status_code=403, detail="Permission denied to edit this calendar entry")
 
+    now = datetime.utcnow().replace(tzinfo=None)
+    if _is_entry_finished(entry.start_time, entry.end_time, bool(entry.all_day), now):
+        raise HTTPException(status_code=400, detail="Finished calendar entries cannot be edited")
+
     if payload.title is not None:
         entry.title = payload.title.strip()
     if payload.description is not None:
@@ -633,8 +798,6 @@ async def update_calendar_entry(
         entry.meeting_link = payload.meeting_link.strip() if payload.meeting_link else None
     if payload.use_builtin_video is not None:
         entry.use_builtin_video = payload.use_builtin_video
-        if payload.use_builtin_video and not entry.video_room_id:
-            entry.video_room_id = f"club-meeting-{str(entry.tenant_id).lower()}"
     if payload.video_room_id is not None:
         entry.video_room_id = payload.video_room_id
     if payload.color_hex is not None:
@@ -650,7 +813,9 @@ async def update_calendar_entry(
     if payload.reminders_minutes is not None:
         entry.reminders_minutes = list(payload.reminders_minutes)
     if payload.attendee_user_ids is not None:
-        entry.attendee_user_ids = list(payload.attendee_user_ids)
+        entry.attendee_user_ids = list(
+            dict.fromkeys([str(uid).strip() for uid in payload.attendee_user_ids if str(uid).strip()])
+        )
     if payload.linked_event_id is not None:
         entry.linked_event_id = payload.linked_event_id
     if payload.linked_minute_id is not None:
@@ -658,10 +823,22 @@ async def update_calendar_entry(
     if payload.status is not None:
         entry.status = payload.status.value
 
+    if entry.use_builtin_video:
+        entry.video_room_id = _resolve_meeting_room_id(
+            entry_id=entry.id,
+            tenant_id=entry.tenant_id,
+            use_builtin_video=True,
+            requested_room_id=payload.video_room_id,
+            attendee_user_ids=list(entry.attendee_user_ids or []),
+            visibility=entry.visibility,
+        )
+    else:
+        entry.video_room_id = None
+
     if entry.end_time and entry.start_time and entry.end_time < entry.start_time:
         raise HTTPException(status_code=400, detail="End time cannot be earlier than start time")
 
-    entry.updated_at = datetime.utcnow().replace(tzinfo=None)
+    entry.updated_at = now
     await db.commit()
     await db.refresh(entry)
 
@@ -686,7 +863,7 @@ async def move_calendar_entry(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Drag-and-drop reschedule endpoint for Planned Meetings & Calendar Entries."""
+    """Drag-and-drop reschedule endpoint for future Planned Meetings & Calendar Entries."""
     entry = (await db.execute(select(CalendarEntry).where(CalendarEntry.id == entry_id))).scalar_one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Calendar entry not found")
@@ -700,7 +877,18 @@ async def move_calendar_entry(
     if not is_super and not is_private_owner and role not in CALENDAR_MANAGERS:
         raise HTTPException(status_code=403, detail="Permission denied to reschedule this entry")
 
+    now = datetime.utcnow().replace(tzinfo=None)
+    if _is_entry_finished(entry.start_time, entry.end_time, bool(entry.all_day), now):
+        raise HTTPException(status_code=400, detail="Past or finished meetings cannot be moved")
+
     new_start = _to_naive_utc(payload.start_time)
+    effective_all_day = payload.all_day if payload.all_day is not None else bool(entry.all_day)
+    target_check_dt = (
+        new_start.replace(hour=23, minute=59, second=59) if (effective_all_day and new_start) else new_start
+    )
+    if target_check_dt and target_check_dt <= now:
+        raise HTTPException(status_code=400, detail="Target date and time must be in the future")
+
     if payload.end_time is not None:
         new_end = _to_naive_utc(payload.end_time)
     elif entry.end_time and entry.start_time:
@@ -713,7 +901,7 @@ async def move_calendar_entry(
     entry.end_time = new_end
     if payload.all_day is not None:
         entry.all_day = payload.all_day
-    entry.updated_at = datetime.utcnow().replace(tzinfo=None)
+    entry.updated_at = now
 
     await db.commit()
     await db.refresh(entry)
@@ -739,7 +927,7 @@ async def move_club_event(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Drag-and-drop reschedule endpoint for standard Club Events."""
+    """Drag-and-drop reschedule endpoint for future Club Events."""
     role = _role_str(current_user)
     if role not in EVENT_MANAGERS:
         raise HTTPException(status_code=403, detail="Only Planner or President can reschedule club events")
@@ -751,7 +939,14 @@ async def move_club_event(
     if role != "SUPER_ADMIN" and event.tenant_id != current_user.tenant_id:
         raise HTTPException(status_code=403, detail="Forbidden")
 
+    now = datetime.utcnow().replace(tzinfo=None)
+    if event.start_time <= now:
+        raise HTTPException(status_code=400, detail="Past or already started events cannot be moved")
+
     new_start = _to_naive_utc(payload.start_time)
+    if not new_start or new_start <= now:
+        raise HTTPException(status_code=400, detail="Target date and time must be in the future")
+
     if payload.end_time is not None:
         new_end = _to_naive_utc(payload.end_time)
     elif event.end_time and event.start_time:
@@ -761,7 +956,7 @@ async def move_club_event(
 
     event.start_time = new_start
     event.end_time = new_end
-    event.updated_at = datetime.utcnow().replace(tzinfo=None)
+    event.updated_at = now
 
     await db.commit()
     await db.refresh(event)
@@ -826,8 +1021,21 @@ async def delete_calendar_entry(
         raise HTTPException(status_code=403, detail="Forbidden")
 
     is_private_owner = entry.visibility == CalendarVisibility.PRIVATE.value and entry.creator_id == current_user.id
-    if not is_super and not is_private_owner and role not in CALENDAR_MANAGERS:
-        raise HTTPException(status_code=403, detail="Permission denied to delete this calendar entry")
+    now = datetime.utcnow().replace(tzinfo=None)
+    is_finished = _is_entry_finished(entry.start_time, entry.end_time, bool(entry.all_day), now)
+
+    if is_finished:
+        if not is_super and not is_private_owner and role not in PAST_DELETE_AUTHORIZED_ROLES:
+            raise HTTPException(
+                status_code=403,
+                detail="Special authorization (President or Vice President) is required to delete finished meetings",
+            )
+    else:
+        if not is_super and not is_private_owner and role not in CALENDAR_MANAGERS:
+            raise HTTPException(
+                status_code=403,
+                detail="Only authorized officers or planners can delete future planned meetings",
+            )
 
     tenant_id = entry.tenant_id
     is_private = entry.visibility == CalendarVisibility.PRIVATE.value

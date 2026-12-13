@@ -59,6 +59,16 @@ class MemberVerificationResult(BaseModel):
     dues_standing: str
     verified_at: str
 
+class MemberDirectoryItem(BaseModel):
+    id: uuid.UUID
+    full_name: str
+    role: str
+
+    class Config:
+        from_attributes = True
+
+
+
 
 def generate_friendly_temp_password(org_type: Optional[str] = "LIONS") -> str:
     chars = string.ascii_letters + string.digits
@@ -174,6 +184,34 @@ async def list_club_members(
 
     result = await db.execute(query)
     return result.scalars().all()
+
+
+@router.get("/directory", response_model=List[MemberDirectoryItem])
+async def list_member_directory(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Returns active members of the current user's club for meeting/call participant selection."""
+    if current_user.role == UserRole.SUPER_ADMIN:
+        query = select(User).where(User.is_active == True).order_by(User.full_name.asc())
+    elif current_user.tenant_id:
+        query = (
+            select(User)
+            .where(User.tenant_id == current_user.tenant_id, User.is_active == True)
+            .order_by(User.full_name.asc())
+        )
+    else:
+        return []
+
+    users = (await db.execute(query)).scalars().all()
+    return [
+        MemberDirectoryItem(
+            id=u.id,
+            full_name=u.full_name,
+            role=u.role.value if hasattr(u.role, "value") else str(u.role),
+        )
+        for u in users
+    ]
 
 
 @router.patch("/{member_id}", response_model=MemberResponse)

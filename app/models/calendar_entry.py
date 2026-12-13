@@ -78,3 +78,23 @@ class CalendarEntry(Base):
     # Relationships
     tenant = relationship("Tenant")
     creator = relationship("User")
+
+
+class EventCallConfig(Base):
+    __tablename__ = "event_call_configs"
+
+    event_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("events.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    tenant_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    use_builtin_video = Column(Boolean, default=False, nullable=False)
+    video_room_id = Column(String(150), nullable=True)
+    invited_user_ids = Column(JSONB, default=list, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
