@@ -12,6 +12,7 @@ from app.core.config import settings
 # Ensure models are imported so Base.metadata knows about them
 import app.models.event_proposal
 import app.models.calendar_entry
+import app.models.chat
 
 # Router Imports
 from app.api.v1.auth import router as auth_router
@@ -38,13 +39,21 @@ app = FastAPI(
     description="SaaS Backend for Community Clubs",
 )
 
-# Startup event to ensure tables exist in Neon PostgreSQL
+# Startup event to ensure tables and newly added columns exist in Neon PostgreSQL
 @app.on_event("startup")
 async def init_tables():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # Safe non-breaking column additions for existing chat_messages table
+        try:
+            await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS is_edited BOOLEAN DEFAULT FALSE;"))
+            await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS edited_at TIMESTAMP WITHOUT TIME ZONE;"))
+            await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN DEFAULT FALSE;"))
+            await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS reactions JSONB DEFAULT '{}'::jsonb;"))
+        except Exception:
+            pass
 
-# CORS configuration
+# Explicit CORS configuration for chatup.fi and preview edge domains
 origins = [
     "https://chatup.fi",
     "https://www.chatup.fi",
@@ -55,7 +64,7 @@ origins = [
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=origins,
     allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
