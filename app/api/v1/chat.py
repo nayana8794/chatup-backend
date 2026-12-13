@@ -2,7 +2,7 @@
 import uuid
 import asyncio
 from datetime import datetime
-from typing import List
+from typing import List, Dict
 from fastapi import (
     APIRouter,
     Depends,
@@ -14,8 +14,8 @@ from fastapi import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, and_, or_, desc, func
+from sqlalchemy.orm.attributes import flag_modified
 import jwt
-from pydantic import BaseModel
 
 from app.core.database import get_db, AsyncSessionLocal
 from app.core.deps import get_current_user
@@ -34,6 +34,9 @@ from app.schemas.chat import (
     ChatRoomResponse,
     MessageResponse,
     CreateDirectChatRequest,
+    SendMessageRequest,
+    EditMessageRequest,
+    ReactMessageRequest,
 )
 
 router = APIRouter(prefix="/chat", tags=["Real-time Chat"])
@@ -49,6 +52,33 @@ BOARD_ROLES = [
     UserRole.TREASURER,
     UserRole.VICE_TREASURER,
 ]
+
+ADMIN_MODERATOR_ROLES = [
+    UserRole.SUPER_ADMIN,
+    UserRole.PRESIDENT,
+    UserRole.VICE_PRESIDENT,
+]
+
+
+def _format_message_response(msg: ChatMessage, name: str, role: str) -> MessageResponse:
+    is_del = bool(getattr(msg, "is_deleted", False))
+    raw_reactions: Dict[str, List[str]] = getattr(msg, "reactions", {}) or {}
+    clean_reactions = {
+        k: list(v) for k, v in raw_reactions.items() if isinstance(v, list) and len(v) > 0
+    }
+    return MessageResponse(
+        id=msg.id,
+        room_id=msg.room_id,
+        sender_id=msg.sender_id,
+        sender_name=name or "Unknown",
+        sender_role=role or "MEMBER",
+        content="This message was deleted" if is_del else msg.content,
+        created_at=msg.created_at,
+        is_edited=bool(getattr(msg, "is_edited", False)) and not is_del,
+        edited_at=getattr(msg, "edited_at", None),
+        is_deleted=is_del,
+        reactions=clean_reactions,
+    )
 
 
 async def ensure_club_default_rooms(tenant_id: uuid.UUID, db: AsyncSession):
@@ -165,12 +195,16 @@ async def get_user_chat_rooms(
             await db.execute(select(func.count(ChatMessage.id)).where(and_(*unread_filter)))
         ).scalar_one()
 
+        last_content = None
+        if last_msg:
+            last_content = "This message was deleted" if getattr(last_msg, "is_deleted", False) else last_msg.content
+
         response_list.append(
             ChatRoomResponse(
                 id=r.id,
                 name=display_name or "Chat Room",
                 room_type=r.room_type,
-                last_message=last_msg.content if last_msg else None,
+                last_message=last_content,
                 last_message_time=last_msg.created_at if last_msg else None,
                 unread_count=unread_count,
             )
@@ -211,7 +245,7 @@ async def mark_room_as_read(
 @router.get("/rooms/{room_id}/messages", response_model=List[MessageResponse])
 async def get_room_messages(
     room_id: uuid.UUID,
-    limit: int = 50,
+    limit: int = 100,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -226,21 +260,13 @@ async def get_room_messages(
     messages = list(reversed(result.all()))
 
     return [
-        MessageResponse(
-            id=msg.id,
-            room_id=msg.room_id,
-            sender_id=msg.sender_id,
-            sender_name=name or "Unknown",
-            sender_role=role.value if role else "MEMBER",
-            content=msg.content,
-            created_at=msg.created_at,
+        _format_message_response(
+            msg,
+            name or "Unknown",
+            role.value if role and hasattr(role, "value") else str(role or "MEMBER"),
         )
         for msg, name, role in messages
     ]
-
-
-class SendMessageRequest(BaseModel):
-    content: str
 
 
 @router.post("/rooms/{room_id}/messages", response_model=MessageResponse)
@@ -261,10 +287,15 @@ async def send_room_message(
         sender_id=current_user.id,
         content=content,
         created_at=now,
+        is_edited=False,
+        is_deleted=False,
+        reactions={},
     )
     db.add(msg)
     await db.commit()
     await db.refresh(msg)
+
+    user_role_str = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
 
     payload = {
         "type": "NEW_CHAT_MESSAGE",
@@ -272,9 +303,13 @@ async def send_room_message(
         "room_id": str(msg.room_id),
         "sender_id": str(current_user.id),
         "sender_name": current_user.full_name,
-        "sender_role": current_user.role.value,
+        "sender_role": user_role_str,
         "content": msg.content,
         "created_at": msg.created_at.isoformat(),
+        "is_edited": False,
+        "edited_at": None,
+        "is_deleted": False,
+        "reactions": {},
     }
 
     # Broadcast via WebSockets
@@ -325,15 +360,143 @@ async def send_room_message(
             tag=f"chat-{str(room_id)}",
         )
 
-    return MessageResponse(
-        id=msg.id,
-        room_id=msg.room_id,
-        sender_id=msg.sender_id,
-        sender_name=current_user.full_name,
-        sender_role=current_user.role.value,
-        content=msg.content,
-        created_at=msg.created_at,
-    )
+    return _format_message_response(msg, current_user.full_name, user_role_str)
+
+
+@router.put("/messages/{message_id}", response_model=MessageResponse)
+async def edit_room_message(
+    message_id: uuid.UUID,
+    req: EditMessageRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Allows sender to edit their message."""
+    new_text = req.content.strip()
+    if not new_text:
+        raise HTTPException(status_code=400, detail="Edited content cannot be empty")
+
+    msg = (await db.execute(select(ChatMessage).where(ChatMessage.id == message_id))).scalar_one_or_none()
+    if not msg:
+        raise HTTPException(status_code=404, detail="Message not found")
+
+    if msg.sender_id != current_user.id and current_user.role != UserRole.SUPER_ADMIN:
+        raise HTTPException(status_code=403, detail="You can only edit your own messages")
+
+    if getattr(msg, "is_deleted", False):
+        raise HTTPException(status_code=400, detail="Cannot edit a deleted message")
+
+    now = datetime.utcnow().replace(tzinfo=None)
+    msg.content = new_text
+    msg.is_edited = True
+    msg.edited_at = now
+
+    await db.commit()
+    await db.refresh(msg)
+
+    sender_name = (
+        await db.execute(select(User.full_name).where(User.id == msg.sender_id))
+    ).scalar_one_or_none() or "Member"
+    user_role_str = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
+
+    payload = {
+        "type": "CHAT_MESSAGE_EDITED",
+        "id": str(msg.id),
+        "room_id": str(msg.room_id),
+        "content": msg.content,
+        "is_edited": True,
+        "edited_at": now.isoformat(),
+    }
+    await manager.broadcast_to_room(str(msg.room_id), payload)
+
+    return _format_message_response(msg, sender_name, user_role_str)
+
+
+@router.delete("/messages/{message_id}")
+async def delete_room_message(
+    message_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Allows sender or Club President/Admin to delete a message (soft delete)."""
+    msg = (await db.execute(select(ChatMessage).where(ChatMessage.id == message_id))).scalar_one_or_none()
+    if not msg:
+        raise HTTPException(status_code=404, detail="Message not found")
+
+    is_author = msg.sender_id == current_user.id
+    is_moderator = current_user.role in ADMIN_MODERATOR_ROLES
+    if not is_author and not is_moderator:
+        raise HTTPException(status_code=403, detail="Permission denied to delete this message")
+
+    msg.is_deleted = True
+    msg.content = "This message was deleted"
+    msg.reactions = {}
+    flag_modified(msg, "reactions")
+
+    await db.commit()
+
+    payload = {
+        "type": "CHAT_MESSAGE_DELETED",
+        "id": str(msg.id),
+        "room_id": str(msg.room_id),
+        "deleted_by_id": str(current_user.id),
+    }
+    await manager.broadcast_to_room(str(msg.room_id), payload)
+
+    return {"status": "success", "id": str(message_id)}
+
+
+@router.post("/messages/{message_id}/react", response_model=MessageResponse)
+async def react_to_room_message(
+    message_id: uuid.UUID,
+    req: ReactMessageRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Toggles an emoji reaction on a message."""
+    emoji = req.emoji.strip()
+    if not emoji:
+        raise HTTPException(status_code=400, detail="Emoji cannot be empty")
+
+    msg = (await db.execute(select(ChatMessage).where(ChatMessage.id == message_id))).scalar_one_or_none()
+    if not msg:
+        raise HTTPException(status_code=404, detail="Message not found")
+
+    if getattr(msg, "is_deleted", False):
+        raise HTTPException(status_code=400, detail="Cannot react to a deleted message")
+
+    current_reactions: Dict[str, List[str]] = dict(getattr(msg, "reactions", {}) or {})
+    my_uid = str(current_user.id).lower()
+
+    user_list = list(current_reactions.get(emoji, []))
+    if my_uid in user_list:
+        user_list.remove(my_uid)
+        if user_list:
+            current_reactions[emoji] = user_list
+        else:
+            current_reactions.pop(emoji, None)
+    else:
+        user_list.append(my_uid)
+        current_reactions[emoji] = user_list
+
+    msg.reactions = current_reactions
+    flag_modified(msg, "reactions")
+    await db.commit()
+    await db.refresh(msg)
+
+    payload = {
+        "type": "CHAT_MESSAGE_REACTED",
+        "id": str(msg.id),
+        "room_id": str(msg.room_id),
+        "reactions": msg.reactions,
+    }
+    await manager.broadcast_to_room(str(msg.room_id), payload)
+
+    sender_name = (
+        await db.execute(select(User.full_name).where(User.id == msg.sender_id))
+    ).scalar_one_or_none() or "Member"
+    user_role_str = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
+
+    return _format_message_response(msg, sender_name, user_role_str)
 
 
 @router.post("/direct", response_model=ChatRoomResponse)
@@ -425,9 +588,14 @@ async def chat_websocket_endpoint(
     try:
         while True:
             data = await websocket.receive_json()
-            content = data.get("content", "").strip()
+            msg_type = data.get("type")
 
-            if content:
+            # A. Normal New Message
+            if not msg_type or msg_type == "chat-message":
+                content = data.get("content", "").strip()
+                if not content:
+                    continue
+
                 async with AsyncSessionLocal() as db:
                     now = datetime.utcnow().replace(tzinfo=None)
                     msg = ChatMessage(
@@ -435,6 +603,9 @@ async def chat_websocket_endpoint(
                         sender_id=user.id,
                         content=content,
                         created_at=now,
+                        is_edited=False,
+                        is_deleted=False,
+                        reactions={},
                     )
                     db.add(msg)
                     await db.commit()
@@ -446,12 +617,15 @@ async def chat_websocket_endpoint(
                         "room_id": str(msg.room_id),
                         "sender_id": str(user.id),
                         "sender_name": user.full_name,
-                        "sender_role": user.role.value,
+                        "sender_role": user.role.value if hasattr(user.role, "value") else str(user.role),
                         "content": msg.content,
                         "created_at": msg.created_at.isoformat(),
+                        "is_edited": False,
+                        "edited_at": None,
+                        "is_deleted": False,
+                        "reactions": {},
                     }
 
-                    # Query participants for Web Push notification
                     p_query = select(ChatParticipant.user_id).where(
                         ChatParticipant.room_id == uuid.UUID(room_id),
                         ChatParticipant.user_id != user.id,
@@ -478,12 +652,10 @@ async def chat_websocket_endpoint(
                                 )
                             sub_users = list((await db.execute(m_query)).scalars().all())
 
-                # 1. Live WebSocket broadcast
                 await manager.broadcast_to_room(room_id, payload)
                 if user.tenant_id:
                     await manager.broadcast_to_tenant(str(user.tenant_id), payload)
 
-                # 2. Async Web Push notification for locked/backgrounded devices
                 if sub_users:
                     asyncio.create_task(
                         dispatch_push_to_users(
@@ -518,7 +690,6 @@ async def global_realtime_sync_endpoint(
             await websocket.close(code=1008)
             return
 
-        # Assign Virtual Channels for Platform Owners and Regional Governors
         if user.tenant_id:
             tenant_id_str = str(user.tenant_id).lower()
         elif user.role == UserRole.SUPER_ADMIN:

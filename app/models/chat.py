@@ -2,22 +2,24 @@
 import uuid
 import enum
 from datetime import datetime
-from sqlalchemy import Column, String, Text, DateTime, ForeignKey, Enum
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import Column, String, Text, DateTime, ForeignKey, Enum, Boolean
+from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from app.core.database import Base
+
 
 class RoomType(str, enum.Enum):
     GENERAL = "GENERAL"  # All club members
     BOARD = "BOARD"      # Board members only
     DIRECT = "DIRECT"    # 1-on-1 private chat
 
+
 class ChatRoom(Base):
     __tablename__ = "chat_rooms"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
     tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
-    name = Column(String(255), nullable=True) # Direct chats may not have a fixed name
+    name = Column(String(255), nullable=True)  # Direct chats may not have a fixed name
     room_type = Column(Enum(RoomType), default=RoomType.GENERAL, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -25,6 +27,7 @@ class ChatRoom(Base):
     tenant = relationship("Tenant")
     messages = relationship("ChatMessage", back_populates="room", cascade="all, delete-orphan")
     participants = relationship("ChatParticipant", back_populates="room", cascade="all, delete-orphan")
+
 
 class ChatParticipant(Base):
     __tablename__ = "chat_participants"
@@ -36,6 +39,7 @@ class ChatParticipant(Base):
     room = relationship("ChatRoom", back_populates="participants")
     user = relationship("User")
 
+
 class ChatMessage(Base):
     __tablename__ = "chat_messages"
 
@@ -44,6 +48,13 @@ class ChatMessage(Base):
     sender_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     content = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+    # Editing, Soft-deletion & Emoji reactions
+    is_edited = Column(Boolean, default=False, nullable=True)
+    edited_at = Column(DateTime, nullable=True)
+    is_deleted = Column(Boolean, default=False, nullable=True)
+    # Stored as: {"👍": ["user_id_1", ...], "❤️": ["user_id_2"]}
+    reactions = Column(JSONB, default=dict, nullable=True)
 
     # Relationships
     room = relationship("ChatRoom", back_populates="messages")
