@@ -23,12 +23,15 @@ class ChatRoom(Base):
     room_type = Column(Enum(RoomType), default=RoomType.GENERAL, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
-    # Relationships
+    # Relationships with explicit foreign_keys to prevent multiple path ambiguity
     tenant = relationship("Tenant")
-    messages = relationship("ChatMessage", back_populates="room", cascade="all, delete-orphan")
+    messages = relationship(
+        "ChatMessage",
+        back_populates="room",
+        cascade="all, delete-orphan",
+        foreign_keys="[ChatMessage.room_id]"
+    )
     participants = relationship("ChatParticipant", back_populates="room", cascade="all, delete-orphan")
-    reply_to_id = Column(UUID(as_uuid=True), ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True)
-    reply_snippet = Column(Text, nullable=True)
 
 
 class ChatParticipant(Base):
@@ -51,15 +54,17 @@ class ChatMessage(Base):
     content = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
-    # Editing, Soft-deletion & Emoji reactions
+    # Editing, Soft-deletion, Emoji reactions & Reply quotes
     is_edited = Column(Boolean, default=False, nullable=True)
     edited_at = Column(DateTime, nullable=True)
     is_deleted = Column(Boolean, default=False, nullable=True)
-    # Stored as: {"👍": ["user_id_1", ...], "❤️": ["user_id_2"]}
     reactions = Column(JSONB, default=dict, nullable=True)
+    
+    reply_to_id = Column(UUID(as_uuid=True), ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True)
+    reply_snippet = Column(Text, nullable=True)
 
     # Relationships
-    room = relationship("ChatRoom", back_populates="messages")
+    room = relationship("ChatRoom", back_populates="messages", foreign_keys=[room_id])
     sender = relationship("User")
 
 
