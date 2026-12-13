@@ -27,6 +27,8 @@ class ChatRoom(Base):
     tenant = relationship("Tenant")
     messages = relationship("ChatMessage", back_populates="room", cascade="all, delete-orphan")
     participants = relationship("ChatParticipant", back_populates="room", cascade="all, delete-orphan")
+    reply_to_id = Column(UUID(as_uuid=True), ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True)
+    reply_snippet = Column(Text, nullable=True)
 
 
 class ChatParticipant(Base):

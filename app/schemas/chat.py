@@ -30,6 +30,8 @@ class MessageResponse(BaseModel):
     edited_at: Optional[datetime] = None
     is_deleted: bool = False
     reactions: Dict[str, List[str]] = {}
+    reply_to_id: Optional[uuid.UUID] = None
+    reply_snippet: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -41,7 +43,7 @@ class CreateDirectChatRequest(BaseModel):
 
 class SendMessageRequest(BaseModel):
     content: str
-
+    reply_to_id: Optional[uuid.UUID] = None
 
 class EditMessageRequest(BaseModel):
     content: str

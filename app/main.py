@@ -50,6 +50,8 @@ async def init_tables():
             await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS edited_at TIMESTAMP WITHOUT TIME ZONE;"))
             await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN DEFAULT FALSE;"))
             await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS reactions JSONB DEFAULT '{}'::jsonb;"))
+            await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS reply_to_id UUID;"))
+            await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS reply_snippet TEXT;"))
         except Exception:
             pass
 
