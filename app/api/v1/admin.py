@@ -73,6 +73,14 @@ class PlatformPricingSettings(BaseModel):
     sepa_bic: str = "NDEAFIHH"
     platform_currency: str = "EUR"
     pilot_notification_email: str = ""
+    # New Database-backed Email Gateway Settings
+    resend_api_key: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from_email: str = ""
+    smtp_use_tls: bool = True
 
 
 class PublicPricingResponse(BaseModel):

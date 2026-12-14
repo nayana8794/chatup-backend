@@ -1,4 +1,4 @@
-# chatup/backend/app/core/email_service.py
+# chatup/backend/app/core/email_service.py (Updated with DB lookup)
 import asyncio
 import html
 import logging
@@ -6,17 +6,51 @@ import smtplib
 from email.message import EmailMessage
 from typing import Optional
 import aiohttp
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 
 from app.core.config import settings
+from app.models.platform import PlatformSetting
 
 logger = logging.getLogger("uvicorn.error")
 
 
-def _send_smtp_sync(to_email: str, subject: str, text_body: str, html_body: str) -> bool:
-    if not settings.SMTP_HOST or not settings.SMTP_USER or not settings.SMTP_PASSWORD:
+async def get_db_email_config(db: AsyncSession) -> dict:
+    try:
+        row = (
+            await db.execute(
+                select(PlatformSetting).where(PlatformSetting.key == "pricing_config")
+            )
+        ).scalar_one_or_none()
+        if row and isinstance(row.value_json, dict):
+            j = row.value_json
+            return {
+                "resend_api_key": j.get("resend_api_key") or settings.RESEND_API_KEY,
+                "smtp_host": j.get("smtp_host") or settings.SMTP_HOST,
+                "smtp_port": int(j.get("smtp_port") or settings.SMTP_PORT or 587),
+                "smtp_user": j.get("smtp_user") or settings.SMTP_USER,
+                "smtp_password": j.get("smtp_password") or settings.SMTP_PASSWORD,
+                "smtp_from_email": j.get("smtp_from_email") or settings.SMTP_FROM_EMAIL,
+                "smtp_use_tls": bool(j.get("smtp_use_tls", settings.SMTP_USE_TLS)),
+            }
+    except Exception:
+        pass
+    return {
+        "resend_api_key": settings.RESEND_API_KEY,
+        "smtp_host": settings.SMTP_HOST,
+        "smtp_port": settings.SMTP_PORT,
+        "smtp_user": settings.SMTP_USER,
+        "smtp_password": settings.SMTP_PASSWORD,
+        "smtp_from_email": settings.SMTP_FROM_EMAIL,
+        "smtp_use_tls": settings.SMTP_USE_TLS,
+    }
+
+
+def _send_smtp_sync(cfg: dict, to_email: str, subject: str, text_body: str, html_body: str) -> bool:
+    if not cfg["smtp_host"] or not cfg["smtp_user"] or not cfg["smtp_password"]:
         return False
 
-    from_addr = settings.SMTP_FROM_EMAIL or settings.SMTP_USER
+    from_addr = cfg["smtp_from_email"] or cfg["smtp_user"]
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = f"ChatUp SaaS <{from_addr}>"
@@ -24,15 +58,16 @@ def _send_smtp_sync(to_email: str, subject: str, text_body: str, html_body: str)
     msg.set_content(text_body)
     msg.add_alternative(html_body, subtype="html")
 
-    with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=15) as server:
-        if settings.SMTP_USE_TLS:
+    with smtplib.SMTP(cfg["smtp_host"], cfg["smtp_port"], timeout=15) as server:
+        if cfg["smtp_use_tls"]:
             server.starttls()
-        server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+        server.login(cfg["smtp_user"], cfg["smtp_password"])
         server.send_message(msg)
     return True
 
 
 async def send_pilot_inquiry_email(
+    db: AsyncSession,
     recipient_email: str,
     org_name: str,
     country_district: Optional[str],
@@ -42,11 +77,11 @@ async def send_pilot_inquiry_email(
     estimated_members: int,
     selected_plan: Optional[str],
 ) -> bool:
-    """Sends an automated email alert to the configured Admin notification email."""
     clean_recipient = (recipient_email or "").strip()
     if not clean_recipient:
-        logger.info("Pilot inquiry saved, but no pilot_notification_email is configured in Settings.")
         return False
+
+    cfg = await get_db_email_config(db)
 
     subject = f"New ChatUp Free Pilot Inquiry: {org_name}"
     plan_label = selected_plan or "Club Executive"
@@ -87,15 +122,14 @@ async def send_pilot_inquiry_email(
     </div>
     """
 
-    # 1. Try Resend HTTP API if configured
-    if settings.RESEND_API_KEY:
+    if cfg["resend_api_key"]:
         try:
-            from_addr = settings.SMTP_FROM_EMAIL or "ChatUp SaaS <noreply@chatup.fi>"
+            from_addr = cfg["smtp_from_email"] or "ChatUp SaaS <noreply@chatup.fi>"
             async with aiohttp.ClientSession() as session:
                 async with session.post(
                     "https://api.resend.com/emails",
                     headers={
-                        "Authorization": f"Bearer {settings.RESEND_API_KEY}",
+                        "Authorization": f"Bearer {cfg['resend_api_key']}",
                         "Content-Type": "application/json",
                     },
                     json={
@@ -109,22 +143,15 @@ async def send_pilot_inquiry_email(
                 ) as resp:
                     if 200 <= resp.status < 300:
                         return True
-                    err_txt = await resp.text()
-                    logger.warning(f"Resend API email failed ({resp.status}): {err_txt}")
-        except Exception as e:
-            logger.warning(f"Resend API exception: {e}")
+        except Exception:
+            pass
 
-    # 2. Fallback to Standard SMTP if configured
-    if settings.SMTP_HOST and settings.SMTP_USER and settings.SMTP_PASSWORD:
+    if cfg["smtp_host"] and cfg["smtp_user"] and cfg["smtp_password"]:
         try:
             return await asyncio.to_thread(
-                _send_smtp_sync, clean_recipient, subject, text_body, html_body
+                _send_smtp_sync, cfg, clean_recipient, subject, text_body, html_body
             )
-        except Exception as e:
-            logger.warning(f"SMTP email failed: {e}")
-            return False
+        except Exception:
+            pass
 
-    logger.warning(
-        "Email notification skipped: configure RESEND_API_KEY or SMTP_HOST/SMTP_USER/SMTP_PASSWORD in environment variables."
-    )
     return False
