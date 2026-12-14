@@ -2,10 +2,11 @@
 import re
 import uuid
 from datetime import datetime, timedelta
-from typing import List, Optional
-from pydantic import BaseModel, EmailStr
+from typing import List, Optional, Literal
+from pydantic import BaseModel, EmailStr, Field
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     HTTPException,
     status,
@@ -21,8 +22,10 @@ import cloudinary.uploader
 
 from app.core.database import get_db
 from app.core.deps import get_current_user
+from app.core.email_service import send_pilot_inquiry_email
 from app.core.security import get_password_hash, generate_temporary_password
 from app.core.ws_manager import manager
+from app.models.platform import PlatformSetting, PilotInquiry
 from app.models.tenant import Tenant
 from app.models.user import User, UserRole
 from app.schemas.tenant import (
@@ -40,6 +43,8 @@ from app.schemas.tenant import (
 )
 
 router = APIRouter(prefix="/admin", tags=["Super Admin Console"])
+
+PRICING_SETTING_KEY = "pricing_config"
 
 
 def extract_district_code(district_str: Optional[str]) -> str:
@@ -67,6 +72,7 @@ class PlatformPricingSettings(BaseModel):
     sepa_iban: str = "FI21 1234 5600 0007 85"
     sepa_bic: str = "NDEAFIHH"
     platform_currency: str = "EUR"
+    pilot_notification_email: str = ""
 
 
 class PublicPricingResponse(BaseModel):
@@ -82,8 +88,89 @@ class PublicPricingResponse(BaseModel):
     default_trial_days: int
 
 
-# In-memory platform settings initialized with defaults
+class PilotInquiryCreateRequest(BaseModel):
+    org_name: str = Field(..., min_length=1, max_length=255)
+    country_district: Optional[str] = None
+    contact_name: str = Field(..., min_length=1, max_length=255)
+    contact_email: EmailStr
+    contact_phone: Optional[str] = None
+    estimated_members: int = Field(default=45, ge=1, le=5000)
+    selected_plan: Optional[str] = None
+
+
+class PilotInquiryUpdateRequest(BaseModel):
+    status: Optional[Literal["NEW", "CONTACTED", "CONVERTED", "ARCHIVED"]] = None
+    notes: Optional[str] = None
+
+
+class PilotInquiryResponse(BaseModel):
+    id: uuid.UUID
+    org_name: str
+    country_district: Optional[str] = None
+    contact_name: str
+    contact_email: str
+    contact_phone: Optional[str] = None
+    estimated_members: int
+    selected_plan: Optional[str] = None
+    status: str
+    notes: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+# Singleton kept in sync with Neon PostgreSQL so modules like members.py always read live values
 global_platform_settings = PlatformPricingSettings()
+
+
+def _apply_settings_in_place(data: dict) -> PlatformPricingSettings:
+    validated = PlatformPricingSettings(**data)
+    for field_name, field_val in validated.model_dump().items():
+        setattr(global_platform_settings, field_name, field_val)
+    return global_platform_settings
+
+
+async def load_platform_settings_from_db(db: AsyncSession) -> PlatformPricingSettings:
+    try:
+        row = (
+            await db.execute(
+                select(PlatformSetting).where(PlatformSetting.key == PRICING_SETTING_KEY)
+            )
+        ).scalar_one_or_none()
+        if row and isinstance(row.value_json, dict):
+            return _apply_settings_in_place(row.value_json)
+    except Exception:
+        pass
+    return global_platform_settings
+
+
+async def save_platform_settings_to_db(
+    db: AsyncSession, payload: PlatformPricingSettings
+) -> PlatformPricingSettings:
+    now = datetime.utcnow().replace(tzinfo=None)
+    data = payload.model_dump()
+    row = (
+        await db.execute(
+            select(PlatformSetting).where(PlatformSetting.key == PRICING_SETTING_KEY)
+        )
+    ).scalar_one_or_none()
+
+    if row:
+        row.value_json = data
+        flag_modified(row, "value_json")
+        row.updated_at = now
+    else:
+        row = PlatformSetting(
+            key=PRICING_SETTING_KEY,
+            value_json=data,
+            updated_at=now,
+        )
+        db.add(row)
+
+    await db.commit()
+    return _apply_settings_in_place(data)
 
 
 def calculate_club_annual_value(features: dict, member_count: int) -> float:
@@ -185,42 +272,155 @@ class RecordClubPaymentRequest(BaseModel):
     notes: Optional[str] = None
 
 
-# ================= GLOBAL PLATFORM PRICING SETTINGS =================
+# ================= GLOBAL PLATFORM PRICING SETTINGS (DB PERSISTENT) =================
 @router.get("/public-pricing", response_model=PublicPricingResponse)
-async def get_public_pricing():
-    """Public read-only pricing endpoint for the commercial landing website (excludes private banking info)."""
+async def get_public_pricing(db: AsyncSession = Depends(get_db)):
+    """Public read-only pricing endpoint for the commercial landing website (loaded from PostgreSQL)."""
+    cfg = await load_platform_settings_from_db(db)
     return PublicPricingResponse(
-        per_member_monthly_eur=global_platform_settings.per_member_monthly_eur,
-        per_member_yearly_eur=global_platform_settings.per_member_yearly_eur,
-        club_executive_monthly_eur=global_platform_settings.club_executive_monthly_eur,
-        club_executive_yearly_eur=global_platform_settings.club_executive_yearly_eur,
-        association_pro_monthly_eur=global_platform_settings.association_pro_monthly_eur,
-        association_pro_yearly_eur=global_platform_settings.association_pro_yearly_eur,
-        district_bundle_yearly_eur=global_platform_settings.district_bundle_yearly_eur,
-        one_time_setup_fee_eur=global_platform_settings.one_time_setup_fee_eur,
-        waive_setup_fee_on_yearly=global_platform_settings.waive_setup_fee_on_yearly,
-        default_trial_days=global_platform_settings.default_trial_days,
+        per_member_monthly_eur=cfg.per_member_monthly_eur,
+        per_member_yearly_eur=cfg.per_member_yearly_eur,
+        club_executive_monthly_eur=cfg.club_executive_monthly_eur,
+        club_executive_yearly_eur=cfg.club_executive_yearly_eur,
+        association_pro_monthly_eur=cfg.association_pro_monthly_eur,
+        association_pro_yearly_eur=cfg.association_pro_yearly_eur,
+        district_bundle_yearly_eur=cfg.district_bundle_yearly_eur,
+        one_time_setup_fee_eur=cfg.one_time_setup_fee_eur,
+        waive_setup_fee_on_yearly=cfg.waive_setup_fee_on_yearly,
+        default_trial_days=cfg.default_trial_days,
     )
 
 
 @router.get("/pricing-config", response_model=PlatformPricingSettings)
 async def get_platform_pricing_settings(
     _: User = Depends(verify_super_admin),
+    db: AsyncSession = Depends(get_db),
 ):
-    """Retrieves global SaaS subscription pricing and billing defaults."""
-    return global_platform_settings
+    """Retrieves global SaaS subscription pricing, notification email, and billing defaults."""
+    return await load_platform_settings_from_db(db)
 
 
 @router.put("/pricing-config", response_model=PlatformPricingSettings)
 async def update_platform_pricing_settings(
     payload: PlatformPricingSettings,
     _: User = Depends(verify_super_admin),
+    db: AsyncSession = Depends(get_db),
 ):
-    """Updates global platform pricing and syncs live across all subscription calculators."""
-    global global_platform_settings
-    global_platform_settings = payload
+    """Persists global platform pricing and notification email in PostgreSQL and syncs live."""
+    saved = await save_platform_settings_to_db(db, payload)
     await notify_platform()
-    return global_platform_settings
+    return saved
+
+
+# ================= FREE PILOT INQUIRIES (PUBLIC SUBMIT + SUPER ADMIN INBOX) =================
+@router.post("/pilot-inquiries", response_model=PilotInquiryResponse)
+async def submit_pilot_inquiry(
+    payload: PilotInquiryCreateRequest,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    """Public endpoint called by chatup.fi landing page when a visitor requests a free pilot."""
+    now = datetime.utcnow().replace(tzinfo=None)
+    inquiry = PilotInquiry(
+        id=uuid.uuid4(),
+        org_name=payload.org_name.strip(),
+        country_district=payload.country_district.strip() if payload.country_district else None,
+        contact_name=payload.contact_name.strip(),
+        contact_email=payload.contact_email.lower().strip(),
+        contact_phone=payload.contact_phone.strip() if payload.contact_phone else None,
+        estimated_members=payload.estimated_members,
+        selected_plan=payload.selected_plan.strip() if payload.selected_plan else None,
+        status="NEW",
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(inquiry)
+    await db.commit()
+    await db.refresh(inquiry)
+
+    cfg = await load_platform_settings_from_db(db)
+    if cfg.pilot_notification_email:
+        background_tasks.add_task(
+            send_pilot_inquiry_email,
+            recipient_email=cfg.pilot_notification_email,
+            org_name=inquiry.org_name,
+            country_district=inquiry.country_district,
+            contact_name=inquiry.contact_name,
+            contact_email=inquiry.contact_email,
+            contact_phone=inquiry.contact_phone,
+            estimated_members=inquiry.estimated_members,
+            selected_plan=inquiry.selected_plan,
+        )
+
+    try:
+        await manager.broadcast_to_tenant(
+            "platform_admin_channel",
+            {
+                "type": "PILOT_INQUIRY_CREATED",
+                "inquiry_id": str(inquiry.id),
+                "org_name": inquiry.org_name,
+            },
+        )
+        await notify_platform()
+    except Exception:
+        pass
+
+    return inquiry
+
+
+@router.get("/pilot-inquiries", response_model=List[PilotInquiryResponse])
+async def list_pilot_inquiries(
+    _: User = Depends(verify_super_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Lists all free pilot inquiries for Super Admin review."""
+    rows = (
+        await db.execute(select(PilotInquiry).order_by(PilotInquiry.created_at.desc()))
+    ).scalars().all()
+    return rows
+
+
+@router.patch("/pilot-inquiries/{inquiry_id}", response_model=PilotInquiryResponse)
+async def update_pilot_inquiry(
+    inquiry_id: uuid.UUID,
+    payload: PilotInquiryUpdateRequest,
+    _: User = Depends(verify_super_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    inquiry = (
+        await db.execute(select(PilotInquiry).where(PilotInquiry.id == inquiry_id))
+    ).scalar_one_or_none()
+    if not inquiry:
+        raise HTTPException(status_code=404, detail="Pilot inquiry not found")
+
+    if payload.status is not None:
+        inquiry.status = payload.status
+    if payload.notes is not None:
+        inquiry.notes = payload.notes.strip() if payload.notes else None
+    inquiry.updated_at = datetime.utcnow().replace(tzinfo=None)
+
+    await db.commit()
+    await db.refresh(inquiry)
+    await notify_platform()
+    return inquiry
+
+
+@router.delete("/pilot-inquiries/{inquiry_id}")
+async def delete_pilot_inquiry(
+    inquiry_id: uuid.UUID,
+    _: User = Depends(verify_super_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    inquiry = (
+        await db.execute(select(PilotInquiry).where(PilotInquiry.id == inquiry_id))
+    ).scalar_one_or_none()
+    if not inquiry:
+        raise HTTPException(status_code=404, detail="Pilot inquiry not found")
+
+    await db.delete(inquiry)
+    await db.commit()
+    await notify_platform()
+    return {"status": "success", "message": "Pilot inquiry deleted"}
 
 
 @router.get("/stats")
@@ -228,6 +428,8 @@ async def get_platform_telemetry(
     _: User = Depends(verify_super_admin),
     db: AsyncSession = Depends(get_db),
 ):
+    await load_platform_settings_from_db(db)
+
     total_clubs = (await db.execute(select(func.count(Tenant.id)))).scalar_one() or 0
     active_clubs = (
         await db.execute(select(func.count(Tenant.id)).where(Tenant.is_active == True))
@@ -251,6 +453,16 @@ async def get_platform_telemetry(
     total_governors = (
         await db.execute(select(func.count(User.id)).where(User.role == UserRole.DISTRICT_GOVERNOR))
     ).scalar_one() or 0
+
+    new_pilot_inquiries = 0
+    try:
+        new_pilot_inquiries = (
+            await db.execute(
+                select(func.count(PilotInquiry.id)).where(PilotInquiry.status == "NEW")
+            )
+        ).scalar_one() or 0
+    except Exception:
+        new_pilot_inquiries = 0
 
     all_tenants = (await db.execute(select(Tenant))).scalars().all()
     counts_res = await db.execute(
@@ -278,6 +490,7 @@ async def get_platform_telemetry(
         "total_members": total_members,
         "total_presidents": total_presidents,
         "total_governors": total_governors,
+        "new_pilot_inquiries": new_pilot_inquiries,
         "estimated_arr_eur": round(estimated_arr_eur, 2),
         "trial_clubs": trial_clubs,
         "paid_clubs": paid_clubs,
@@ -577,6 +790,8 @@ async def create_new_club(
     _: User = Depends(verify_super_admin),
     db: AsyncSession = Depends(get_db),
 ):
+    cfg = await load_platform_settings_from_db(db)
+
     existing_tenant = (
         await db.execute(select(Tenant).where(Tenant.slug == club_in.slug))
     ).scalar_one_or_none()
@@ -597,14 +812,14 @@ async def create_new_club(
             )
 
     now = datetime.utcnow().replace(tzinfo=None)
-    trial_end = (now + timedelta(days=global_platform_settings.default_trial_days)).isoformat()
+    trial_end = (now + timedelta(days=cfg.default_trial_days)).isoformat()
 
     default_features = {
         "video_calls": True,
         "mom_editor": True,
         "social_feed": True,
         "dues_module": True,
-        "max_members": global_platform_settings.default_member_quota,
+        "max_members": cfg.default_member_quota,
         "org_type": "LIONS",
         "organization_header": None,
         "plan_type": "CLUB_EXECUTIVE",
@@ -897,6 +1112,7 @@ async def update_club_subscription(
     db: AsyncSession = Depends(get_db),
 ):
     """Configures Hybrid SaaS Plan (Flex Per-Person / Flat Monthly & Yearly / District Bundle) for a club."""
+    cfg = await load_platform_settings_from_db(db)
     club = (await db.execute(select(Tenant).where(Tenant.id == club_id))).scalar_one_or_none()
     if not club:
         raise HTTPException(status_code=404, detail="Club workspace not found")
@@ -915,7 +1131,7 @@ async def update_club_subscription(
         current_features.pop("custom_price_eur", None)
 
     if payload.subscription_status == "TRIAL":
-        days = payload.trial_days if payload.trial_days is not None else global_platform_settings.default_trial_days
+        days = payload.trial_days if payload.trial_days is not None else cfg.default_trial_days
         current_features["trial_ends_at"] = (now + timedelta(days=days)).isoformat()
     elif payload.subscription_status == "ACTIVE":
         cycle_days = 365 if payload.billing_cycle == "YEARLY" else 30

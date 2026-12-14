@@ -6,18 +6,19 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 
-from app.core.database import get_db, engine, Base
+from app.core.database import get_db, engine, Base, AsyncSessionLocal
 from app.core.config import settings
 
 # Ensure models are imported so Base.metadata knows about them
 import app.models.event_proposal
 import app.models.calendar_entry
 import app.models.chat
+import app.models.platform
 
 # Router Imports
 from app.api.v1.auth import router as auth_router
 from app.api.v1.members import router as members_router
-from app.api.v1.admin import router as admin_router
+from app.api.v1.admin import router as admin_router, load_platform_settings_from_db
 from app.api.v1.meeting_minutes import router as mom_router
 from app.api.v1.chat import router as chat_router
 from app.api.v1.events import router as events_router
@@ -39,12 +40,11 @@ app = FastAPI(
     description="SaaS Backend for Community Clubs",
 )
 
-# Startup event to ensure tables and newly added columns exist in Neon PostgreSQL
+
 @app.on_event("startup")
 async def init_tables():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-        # Safe non-breaking column additions for existing chat_messages table
         try:
             await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS is_edited BOOLEAN DEFAULT FALSE;"))
             await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS edited_at TIMESTAMP WITHOUT TIME ZONE;"))
@@ -54,6 +54,14 @@ async def init_tables():
             await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS reply_snippet TEXT;"))
         except Exception:
             pass
+
+    # Hydrate persistent platform pricing & notification email from Neon PostgreSQL on startup
+    try:
+        async with AsyncSessionLocal() as db:
+            await load_platform_settings_from_db(db)
+    except Exception:
+        pass
+
 
 # Explicit CORS configuration for chatup.fi and preview edge domains
 origins = [
