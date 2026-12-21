@@ -63,6 +63,7 @@ class ActiveCallStatusResponse(BaseModel):
     is_active: bool
     room_id: Optional[str] = None
     caller_name: Optional[str] = None
+    host_id: Optional[str] = None
     participant_count: int = 0
     call_type: str = "video"
     is_selected_group: bool = False
@@ -74,6 +75,30 @@ def _is_user_allowed_in_room(meta: dict, user_id_str: str) -> bool:
     if allowed is None:
         return True
     return user_id_str.lower() in allowed
+
+
+def _is_actual_host(meta: dict, user_id_str: str) -> bool:
+    host_id = meta.get("host_id")
+    if not host_id:
+        return False
+    return str(host_id).lower() == user_id_str.lower()
+
+
+def _can_user_share_screen(meta: dict, user_id_str: str) -> bool:
+    uid = user_id_str.lower()
+    if _is_actual_host(meta, uid):
+        return True
+    allowed_set: Set[str] = meta.get("screen_share_allowed_ids") or set()
+    return uid in allowed_set
+
+
+def _get_screen_share_allowed_list(meta: dict) -> List[str]:
+    allowed_set: Set[str] = meta.get("screen_share_allowed_ids") or set()
+    host_id = meta.get("host_id")
+    result = set(str(uid).lower() for uid in allowed_set)
+    if host_id:
+        result.add(str(host_id).lower())
+    return list(result)
 
 
 @router.get("/active", response_model=ActiveCallStatusResponse)
@@ -92,6 +117,7 @@ async def get_active_club_call(
     active_room = None
     participant_count = 0
     caller_name = None
+    host_id = None
     call_type = "video"
     is_selected_group = False
     meeting_title = None
@@ -108,6 +134,7 @@ async def get_active_club_call(
         active_room = r_key
         participant_count = len(conns)
         call_type = meta.get("call_type", "video")
+        host_id = meta.get("host_id")
         is_selected_group = bool(meta.get("is_selected_group", False))
         meeting_title = meta.get("meeting_title")
 
@@ -137,6 +164,7 @@ async def get_active_club_call(
             if created_at and (datetime.utcnow().replace(tzinfo=None) - created_at).total_seconds() < 120:
                 active_room = r_key
                 caller_name = sess.get("caller_name")
+                host_id = meta.get("host_id")
                 call_type = sess.get("call_type", "video")
                 is_selected_group = bool(meta.get("is_selected_group", False))
                 meeting_title = meta.get("meeting_title")
@@ -146,6 +174,7 @@ async def get_active_club_call(
         is_active=bool(active_room),
         room_id=active_room,
         caller_name=caller_name,
+        host_id=str(host_id).lower() if host_id else None,
         participant_count=participant_count,
         call_type=call_type,
         is_selected_group=is_selected_group,
@@ -172,6 +201,7 @@ async def get_room_call_status(
     return {
         "is_active": is_active,
         "room_id": room_id,
+        "host_id": str(meta.get("host_id")).lower() if meta.get("host_id") else None,
         "call_type": meta.get("call_type", "video"),
     }
 
@@ -205,6 +235,7 @@ async def initiate_call(
         )
 
     tenant_id_str = str(current_user.tenant_id).lower()
+    host_id_str = str(current_user.id).lower()
     r_key = str(req.room_id).lower()
     clean_call_type = req.call_type.lower()
 
@@ -241,17 +272,18 @@ async def initiate_call(
     if r_key not in call_room_meta:
         allowed_set: Optional[Set[str]] = None
         if is_direct and req.target_user_id:
-            allowed_set = {str(current_user.id).lower(), str(req.target_user_id).lower()}
+            allowed_set = {host_id_str, str(req.target_user_id).lower()}
         elif is_selected_group:
-            allowed_set = {str(current_user.id).lower(), *[str(uid).lower() for uid in selected_ids]}
+            allowed_set = {host_id_str, *[str(uid).lower() for uid in selected_ids]}
 
         call_room_meta[r_key] = {
             "call_type": clean_call_type,
-            "host_id": str(current_user.id),
+            "host_id": host_id_str,
             "tenant_id": tenant_id_str,
             "is_direct": is_direct,
             "is_selected_group": is_selected_group,
             "allowed_user_ids": allowed_set,
+            "screen_share_allowed_ids": {host_id_str},
             "meeting_title": req.meeting_title,
         }
     else:
@@ -262,6 +294,7 @@ async def initiate_call(
                 existing_allowed.add(str(req.target_user_id).lower())
             for uid in selected_ids:
                 existing_allowed.add(str(uid).lower())
+        call_room_meta[r_key].setdefault("screen_share_allowed_ids", set())
 
     active_call_sessions[r_key] = {
         "caller_id": current_user.id,
@@ -298,7 +331,7 @@ async def initiate_call(
         background_tasks.add_task(
             dispatch_push_to_users,
             user_ids=[req.target_user_id],
-            title=f"📞 Incoming {clean_call_type.capitalize()} Call",
+            title=f"Incoming {clean_call_type.capitalize()} Call",
             body=f"{current_user.full_name} is calling you...",
             url=call_url,
             tag=f"call-{r_key}",
@@ -315,7 +348,7 @@ async def initiate_call(
         background_tasks.add_task(
             dispatch_push_to_users,
             user_ids=selected_ids,
-            title=f"👥 {title_label}",
+            title=title_label,
             body=f"{current_user.full_name} invited you to a {clean_call_type} call. Tap to join.",
             url=call_url,
             tag=f"call-{r_key}",
@@ -341,7 +374,7 @@ async def initiate_call(
             background_tasks.add_task(
                 dispatch_push_to_users,
                 user_ids=list(club_members),
-                title="🦁 Live Club Meeting",
+                title="Live Club Meeting",
                 body=f"{current_user.full_name} started a {clean_call_type} meeting. Tap to join.",
                 url=call_url,
                 tag=f"call-{r_key}",
@@ -357,6 +390,7 @@ async def initiate_call(
     return {
         "status": "ringing",
         "room_id": req.room_id,
+        "host_id": host_id_str,
         "call_type": clean_call_type,
         "invited_count": 1 if is_direct else len(selected_ids) if is_selected_group else None,
     }
@@ -385,9 +419,17 @@ async def end_call(
     req: EndCallRequest,
     background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
 ):
+    """Terminates the entire room strictly when called by the actual call Host."""
     r_key = str(req.room_id).lower()
+    my_uid_str = str(current_user.id).lower()
+    meta = call_room_meta.get(r_key)
+
+    if meta and meta.get("host_id") and not _is_actual_host(meta, my_uid_str):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the call host can end this meeting for everyone.",
+        )
 
     if r_key in call_room_meta:
         del call_room_meta[r_key]
@@ -397,7 +439,7 @@ async def end_call(
             try:
                 await conn.send_json({
                     "type": "meeting-ended-by-host",
-                    "message": "The meeting was ended.",
+                    "message": "The meeting was ended by the host.",
                 })
             except Exception:
                 pass
@@ -413,7 +455,7 @@ async def end_call(
             background_tasks.add_task(
                 dispatch_push_to_users,
                 user_ids=[target_uid],
-                title="❌ Missed Call",
+                title="Missed Call",
                 body=f"You missed a {session['call_type']} call from {session['caller_name']}.",
                 url="/calling",
                 tag=f"call-{r_key}",
@@ -465,10 +507,30 @@ async def webrtc_signaling_endpoint(
         tenant_id_str = str(user.tenant_id).lower() if user.tenant_id else None
 
     r_key = str(room_id).lower()
-    meta = call_room_meta.get(r_key, {})
-    if not _is_user_allowed_in_room(meta, str(user_id).lower()):
+    user_id_str = str(user_id).lower()
+
+    # Initialize room metadata safely if a room was entered directly (e.g. from Calendar event)
+    if r_key not in call_room_meta:
+        call_room_meta[r_key] = {
+            "call_type": "video",
+            "host_id": user_id_str,
+            "tenant_id": tenant_id_str,
+            "is_direct": r_key.startswith("direct-"),
+            "is_selected_group": r_key.startswith("group-meeting-"),
+            "allowed_user_ids": None,
+            "screen_share_allowed_ids": {user_id_str},
+            "meeting_title": None,
+        }
+
+    meta = call_room_meta[r_key]
+    if not _is_user_allowed_in_room(meta, user_id_str):
         await websocket.close(code=1008)
         return
+
+    # If host_id is missing for any reason, assign the connecting peer as host
+    if not meta.get("host_id"):
+        meta["host_id"] = user_id_str
+        meta.setdefault("screen_share_allowed_ids", set()).add(user_id_str)
 
     await websocket.accept()
 
@@ -478,10 +540,13 @@ async def webrtc_signaling_endpoint(
         first_peer = True
 
     if r_key in active_call_sessions:
-        active_call_sessions[r_key]["answered_user_ids"].add(str(user_id).lower())
+        active_call_sessions[r_key]["answered_user_ids"].add(user_id_str)
 
-    is_host = user_role in CALL_HOST_ROLES or meta.get("host_id") == str(user_id)
+    # STRICT: Only the actual creator/host of this specific call is host
+    is_host = _is_actual_host(meta, user_id_str)
     room_call_type = meta.get("call_type", "video")
+    can_share_screen = _can_user_share_screen(meta, user_id_str)
+    allowed_share_list = _get_screen_share_allowed_list(meta)
 
     # Notify tenant that meeting is live when first peer enters
     if first_peer and tenant_id_str:
@@ -492,6 +557,7 @@ async def webrtc_signaling_endpoint(
                     "type": "CALL_STARTED",
                     "room_id": room_id,
                     "caller_name": user_name,
+                    "host_id": str(meta.get("host_id")).lower(),
                     "call_type": room_call_type,
                 },
             )
@@ -502,6 +568,10 @@ async def webrtc_signaling_endpoint(
         await websocket.send_json({
             "type": "room-info",
             "call_type": room_call_type,
+            "host_id": str(meta.get("host_id")).lower(),
+            "is_host": is_host,
+            "can_share_screen": can_share_screen,
+            "screen_share_allowed_ids": allowed_share_list,
         })
     except Exception:
         pass
@@ -514,6 +584,7 @@ async def webrtc_signaling_endpoint(
                     "peer_id": info["user_id"],
                     "peer_name": info["user_name"],
                     "peer_role": info["user_role"],
+                    "is_host": info.get("is_host", False),
                 })
             except Exception:
                 pass
@@ -533,27 +604,36 @@ async def webrtc_signaling_endpoint(
                     "peer_id": str(user_id),
                     "peer_name": user_name,
                     "peer_role": user_role,
+                    "is_host": is_host,
                 })
             except Exception:
                 pass
+
+    explicitly_ended_by_host = False
 
     try:
         while True:
             data = await websocket.receive_json()
             msg_type = data.get("type")
             target_peer_id = data.get("target_peer_id")
+            target_uid_lower = str(target_peer_id).lower() if target_peer_id else ""
 
-            if msg_type == "host-end-meeting" and is_host:
-                for conn in list(call_rooms[r_key].keys()):
+            # Only the ACTUAL host can end the meeting for everyone
+            if msg_type == "host-end-meeting":
+                if not is_host:
+                    continue
+                explicitly_ended_by_host = True
+                for conn in list(call_rooms.get(r_key, {}).keys()):
                     try:
                         await conn.send_json({
                             "type": "meeting-ended-by-host",
-                            "message": "The meeting was ended by the President / Host.",
+                            "message": "The meeting was ended by the host.",
                         })
                     except Exception:
                         pass
-                if r_key in call_room_meta:
-                    del call_room_meta[r_key]
+                call_rooms.pop(r_key, None)
+                call_room_meta.pop(r_key, None)
+                active_call_sessions.pop(r_key, None)
                 if tenant_id_str:
                     await manager.broadcast_to_tenant(
                         tenant_id_str,
@@ -562,8 +642,8 @@ async def webrtc_signaling_endpoint(
                 break
 
             if msg_type == "host-mute-peer" and is_host:
-                for conn, info in list(call_rooms[r_key].items()):
-                    if info["user_id"] == target_peer_id:
+                for conn, info in list(call_rooms.get(r_key, {}).items()):
+                    if info["user_id"].lower() == target_uid_lower:
                         try:
                             await conn.send_json({"type": "force-mute"})
                         except Exception:
@@ -571,8 +651,8 @@ async def webrtc_signaling_endpoint(
                 continue
 
             if msg_type == "host-stop-video-peer" and is_host:
-                for conn, info in list(call_rooms[r_key].items()):
-                    if info["user_id"] == target_peer_id:
+                for conn, info in list(call_rooms.get(r_key, {}).items()):
+                    if info["user_id"].lower() == target_uid_lower:
                         try:
                             await conn.send_json({"type": "force-stop-video"})
                         except Exception:
@@ -580,8 +660,8 @@ async def webrtc_signaling_endpoint(
                 continue
 
             if msg_type == "host-kick-peer" and is_host:
-                for conn, info in list(call_rooms[r_key].items()):
-                    if info["user_id"] == target_peer_id:
+                for conn, info in list(call_rooms.get(r_key, {}).items()):
+                    if info["user_id"].lower() == target_uid_lower:
                         try:
                             await conn.send_json({"type": "force-kick"})
                             await conn.close()
@@ -589,15 +669,72 @@ async def webrtc_signaling_endpoint(
                             pass
                 continue
 
+            # Host grants screen share permission to a specific participant
+            if msg_type == "host-grant-screen-share" and is_host and target_uid_lower:
+                current_meta = call_room_meta.get(r_key)
+                if current_meta is not None:
+                    allowed_share = current_meta.setdefault("screen_share_allowed_ids", set())
+                    allowed_share.add(target_uid_lower)
+                    updated_list = _get_screen_share_allowed_list(current_meta)
+                    for conn in list(call_rooms.get(r_key, {}).keys()):
+                        try:
+                            await conn.send_json({
+                                "type": "screen-share-permission",
+                                "target_peer_id": target_uid_lower,
+                                "allowed": True,
+                                "screen_share_allowed_ids": updated_list,
+                            })
+                        except Exception:
+                            pass
+                continue
+
+            # Host revokes screen share permission from a specific participant
+            if msg_type == "host-revoke-screen-share" and is_host and target_uid_lower:
+                current_meta = call_room_meta.get(r_key)
+                if current_meta is not None and not _is_actual_host(current_meta, target_uid_lower):
+                    allowed_share = current_meta.setdefault("screen_share_allowed_ids", set())
+                    allowed_share.discard(target_uid_lower)
+                    updated_list = _get_screen_share_allowed_list(current_meta)
+                    for conn in list(call_rooms.get(r_key, {}).keys()):
+                        try:
+                            await conn.send_json({
+                                "type": "screen-share-permission",
+                                "target_peer_id": target_uid_lower,
+                                "allowed": False,
+                                "screen_share_allowed_ids": updated_list,
+                            })
+                            await conn.send_json({
+                                "type": "screen-share-stopped",
+                                "sender_id": target_uid_lower,
+                            })
+                        except Exception:
+                            pass
+                continue
+
+            # Server-side enforcement for screen-share-started
+            if msg_type == "screen-share-started":
+                current_meta = call_room_meta.get(r_key, {})
+                if not _can_user_share_screen(current_meta, user_id_str):
+                    try:
+                        await websocket.send_json({
+                            "type": "screen-share-permission",
+                            "target_peer_id": user_id_str,
+                            "allowed": False,
+                            "screen_share_allowed_ids": _get_screen_share_allowed_list(current_meta),
+                        })
+                    except Exception:
+                        pass
+                    continue
+
             if target_peer_id:
-                for conn, info in list(call_rooms[r_key].items()):
-                    if info["user_id"].lower() == str(target_peer_id).lower():
+                for conn, info in list(call_rooms.get(r_key, {}).items()):
+                    if info["user_id"].lower() == target_uid_lower:
                         try:
                             await conn.send_json(data)
                         except Exception:
                             pass
             else:
-                for conn in list(call_rooms[r_key].keys()):
+                for conn in list(call_rooms.get(r_key, {}).keys()):
                     if conn != websocket:
                         try:
                             await conn.send_json(data)
@@ -606,57 +743,30 @@ async def webrtc_signaling_endpoint(
     except (WebSocketDisconnect, Exception):
         pass
     finally:
-        was_host_leaving = is_host and (
-            "club-meeting" in r_key or "group-meeting" in r_key or "event-call" in r_key
-        )
-
+        # Remove ONLY the disconnecting socket. NEVER terminate remaining participants on disconnect/leave.
+        # The call only ends globally when the actual host explicitly triggers end-meeting OR the room becomes empty.
         if r_key in call_rooms:
             call_rooms[r_key].pop(websocket, None)
 
-            if was_host_leaving and call_rooms[r_key]:
+            if len(call_rooms[r_key]) == 0:
+                del call_rooms[r_key]
+                call_room_meta.pop(r_key, None)
+                active_call_sessions.pop(r_key, None)
+                if tenant_id_str and not explicitly_ended_by_host:
+                    try:
+                        await manager.broadcast_to_tenant(
+                            tenant_id_str,
+                            {"type": "CALL_ENDED", "room_id": room_id},
+                        )
+                    except Exception:
+                        pass
+            else:
                 for conn in list(call_rooms[r_key].keys()):
                     try:
                         await conn.send_json({
-                            "type": "meeting-ended-by-host",
-                            "message": "The Host has left. The meeting has ended.",
+                            "type": "peer-left",
+                            "peer_id": str(user_id),
+                            "peer_name": user_name,
                         })
                     except Exception:
                         pass
-                call_rooms[r_key].clear()
-                if r_key in call_room_meta:
-                    del call_room_meta[r_key]
-
-            if not call_rooms[r_key]:
-                del call_rooms[r_key]
-                if r_key in call_room_meta:
-                    del call_room_meta[r_key]
-
-        if was_host_leaving and tenant_id_str:
-            try:
-                await manager.broadcast_to_tenant(
-                    tenant_id_str,
-                    {"type": "CALL_ENDED", "room_id": room_id, "ended_by_id": str(user_id)},
-                )
-            except Exception:
-                pass
-
-        # Broadcast live call ended if room is completely empty
-        if r_key not in call_rooms and tenant_id_str:
-            try:
-                await manager.broadcast_to_tenant(
-                    tenant_id_str,
-                    {"type": "CALL_ENDED", "room_id": room_id},
-                )
-            except Exception:
-                pass
-
-        if r_key in call_rooms:
-            for conn in list(call_rooms[r_key].keys()):
-                try:
-                    await conn.send_json({
-                        "type": "peer-left",
-                        "peer_id": str(user_id),
-                        "peer_name": user_name,
-                    })
-                except Exception:
-                    pass
