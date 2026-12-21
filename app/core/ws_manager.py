@@ -1,7 +1,8 @@
 # chatup/backend/app/core/ws_manager.py
-from typing import Dict, Set, Optional
+from typing import Dict, Set, Optional, List
 from datetime import datetime, timedelta
 from fastapi import WebSocket
+
 
 class ConnectionManager:
     def __init__(self):
@@ -9,6 +10,8 @@ class ConnectionManager:
         self.active_rooms: Dict[str, Set[WebSocket]] = {}
         # Tenant-level active WebSockets for global notifications: { tenant_id: Set[WebSocket] }
         self.active_tenants: Dict[str, Set[WebSocket]] = {}
+        # Reference-counted online users per tenant: { tenant_id: { user_id: connection_count } }
+        self.online_users: Dict[str, Dict[str, int]] = {}
         # Real-time Document Locks: { minute_id: dict }
         self.mom_locks: Dict[str, dict] = {}
 
@@ -35,6 +38,20 @@ class ConnectionManager:
                 except Exception:
                     self.disconnect_room(r_key, connection)
 
+    async def broadcast_to_room_except(
+        self, room_id: str, message_data: dict, exclude_ws: WebSocket
+    ):
+        """Broadcasts ephemeral events (e.g. typing indicator) to everyone except the sender socket."""
+        r_key = str(room_id).lower()
+        if r_key in self.active_rooms:
+            for connection in list(self.active_rooms[r_key]):
+                if connection is exclude_ws:
+                    continue
+                try:
+                    await connection.send_json(message_data)
+                except Exception:
+                    self.disconnect_room(r_key, connection)
+
     async def connect_tenant(self, tenant_id: str, websocket: WebSocket):
         await websocket.accept()
         t_key = str(tenant_id).lower()
@@ -48,6 +65,40 @@ class ConnectionManager:
             self.active_tenants[t_key].discard(websocket)
             if not self.active_tenants[t_key]:
                 del self.active_tenants[t_key]
+
+    def mark_user_online(self, tenant_id: str, user_id: str) -> bool:
+        """Increments active tab count. Returns True only when transitioning offline -> online."""
+        t_key = str(tenant_id).lower()
+        u_key = str(user_id).lower()
+        tenant_map = self.online_users.setdefault(t_key, {})
+        prev_count = tenant_map.get(u_key, 0)
+        tenant_map[u_key] = prev_count + 1
+        return prev_count == 0
+
+    def mark_user_offline(self, tenant_id: str, user_id: str) -> bool:
+        """Decrements active tab count. Returns True only when transitioning online -> offline."""
+        t_key = str(tenant_id).lower()
+        u_key = str(user_id).lower()
+        tenant_map = self.online_users.get(t_key)
+        if not tenant_map or u_key not in tenant_map:
+            return False
+        next_count = tenant_map[u_key] - 1
+        if next_count <= 0:
+            del tenant_map[u_key]
+            if not tenant_map:
+                del self.online_users[t_key]
+            return True
+        tenant_map[u_key] = next_count
+        return False
+
+    def get_online_user_ids(self, tenant_id: str) -> List[str]:
+        t_key = str(tenant_id).lower()
+        return list(self.online_users.get(t_key, {}).keys())
+
+    def is_user_online(self, tenant_id: str, user_id: str) -> bool:
+        t_key = str(tenant_id).lower()
+        u_key = str(user_id).lower()
+        return self.online_users.get(t_key, {}).get(u_key, 0) > 0
 
     async def broadcast_to_tenant(self, tenant_id: str, event_data: dict):
         t_key = str(tenant_id).lower()
@@ -118,5 +169,6 @@ class ConnectionManager:
         if current_lock and current_lock["expires_at"] > datetime.utcnow():
             return current_lock
         return None
+
 
 manager = ConnectionManager()

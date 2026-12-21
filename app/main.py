@@ -52,6 +52,13 @@ async def init_tables():
             await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS reactions JSONB DEFAULT '{}'::jsonb;"))
             await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS reply_to_id UUID;"))
             await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS reply_snippet TEXT;"))
+            await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS attachment_url VARCHAR(1024);"))
+            await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS attachment_name VARCHAR(255);"))
+            await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS attachment_type VARCHAR(100);"))
+            await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS attachment_size INTEGER;"))
+            await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS is_pinned BOOLEAN DEFAULT FALSE;"))
+            await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMP WITHOUT TIME ZONE;"))
+            await conn.execute(text("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS pinned_by_id UUID;"))
         except Exception:
             pass
 
