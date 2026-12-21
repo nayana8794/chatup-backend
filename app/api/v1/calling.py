@@ -569,7 +569,7 @@ async def webrtc_signaling_endpoint(
         call_rooms[r_key] = {}
         first_peer = True
 
-    # Evict any stale ghost socket for the same user (e.g. rapid page reload / rejoin)
+    # Evict any stale ghost socket for the same user AND notify peers so old frozen tiles are cleared
     stale_conns = [
         conn
         for conn, info in list(call_rooms[r_key].items())
@@ -581,6 +581,16 @@ async def webrtc_signaling_endpoint(
             await old_conn.close()
         except Exception:
             pass
+    if stale_conns:
+        for conn in list(call_rooms[r_key].keys()):
+            try:
+                await conn.send_json({
+                    "type": "peer-left",
+                    "peer_id": str(user_id),
+                    "peer_name": user_name,
+                })
+            except Exception:
+                pass
 
     if r_key in active_call_sessions:
         active_call_sessions[r_key]["answered_user_ids"].add(user_id_str)
@@ -850,7 +860,6 @@ async def webrtc_signaling_endpoint(
     except (WebSocketDisconnect, Exception):
         pass
     finally:
-        # Only remove THIS socket if it is still registered (prevents stale evicted socket from removing active user)
         if r_key in call_rooms and websocket in call_rooms[r_key]:
             call_rooms[r_key].pop(websocket, None)
 
@@ -867,7 +876,6 @@ async def webrtc_signaling_endpoint(
                     except Exception:
                         pass
             else:
-                # Notify remaining peers that this user left
                 for conn in list(call_rooms[r_key].keys()):
                     try:
                         await conn.send_json({
@@ -878,7 +886,6 @@ async def webrtc_signaling_endpoint(
                     except Exception:
                         pass
 
-                # If the active host left without transferring manually, auto-assign temporary host
                 current_meta = call_room_meta.get(r_key)
                 if current_meta and str(current_meta.get("host_id") or "").lower() == user_id_str:
                     next_host = _pick_fallback_host(r_key)
