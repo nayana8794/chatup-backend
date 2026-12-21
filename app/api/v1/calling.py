@@ -527,7 +527,6 @@ async def webrtc_signaling_endpoint(
         await websocket.close(code=1008)
         return
 
-    # If host_id is missing for any reason, assign the connecting peer as host
     if not meta.get("host_id"):
         meta["host_id"] = user_id_str
         meta.setdefault("screen_share_allowed_ids", set()).add(user_id_str)
@@ -542,13 +541,11 @@ async def webrtc_signaling_endpoint(
     if r_key in active_call_sessions:
         active_call_sessions[r_key]["answered_user_ids"].add(user_id_str)
 
-    # STRICT: Only the actual creator/host of this specific call is host
     is_host = _is_actual_host(meta, user_id_str)
     room_call_type = meta.get("call_type", "video")
     can_share_screen = _can_user_share_screen(meta, user_id_str)
     allowed_share_list = _get_screen_share_allowed_list(meta)
 
-    # Notify tenant that meeting is live when first peer enters
     if first_peer and tenant_id_str:
         try:
             await manager.broadcast_to_tenant(
@@ -618,7 +615,6 @@ async def webrtc_signaling_endpoint(
             target_peer_id = data.get("target_peer_id")
             target_uid_lower = str(target_peer_id).lower() if target_peer_id else ""
 
-            # Only the ACTUAL host can end the meeting for everyone
             if msg_type == "host-end-meeting":
                 if not is_host:
                     continue
@@ -669,6 +665,32 @@ async def webrtc_signaling_endpoint(
                             pass
                 continue
 
+            # Non-host participant requests screen share permission from the host
+            if msg_type == "request-screen-share":
+                current_meta = call_room_meta.get(r_key, {})
+                if _can_user_share_screen(current_meta, user_id_str):
+                    try:
+                        await websocket.send_json({
+                            "type": "screen-share-permission",
+                            "target_peer_id": user_id_str,
+                            "allowed": True,
+                            "screen_share_allowed_ids": _get_screen_share_allowed_list(current_meta),
+                        })
+                    except Exception:
+                        pass
+                else:
+                    for conn, info in list(call_rooms.get(r_key, {}).items()):
+                        if info.get("is_host"):
+                            try:
+                                await conn.send_json({
+                                    "type": "screen-share-requested",
+                                    "requester_id": user_id_str,
+                                    "requester_name": user_name,
+                                })
+                            except Exception:
+                                pass
+                continue
+
             # Host grants screen share permission to a specific participant
             if msg_type == "host-grant-screen-share" and is_host and target_uid_lower:
                 current_meta = call_room_meta.get(r_key)
@@ -711,6 +733,19 @@ async def webrtc_signaling_endpoint(
                             pass
                 continue
 
+            # Host declines a screen share request
+            if msg_type == "host-decline-screen-share" and is_host and target_uid_lower:
+                for conn, info in list(call_rooms.get(r_key, {}).items()):
+                    if info["user_id"].lower() == target_uid_lower:
+                        try:
+                            await conn.send_json({
+                                "type": "screen-share-declined",
+                                "target_peer_id": target_uid_lower,
+                            })
+                        except Exception:
+                            pass
+                continue
+
             # Server-side enforcement for screen-share-started
             if msg_type == "screen-share-started":
                 current_meta = call_room_meta.get(r_key, {})
@@ -743,8 +778,6 @@ async def webrtc_signaling_endpoint(
     except (WebSocketDisconnect, Exception):
         pass
     finally:
-        # Remove ONLY the disconnecting socket. NEVER terminate remaining participants on disconnect/leave.
-        # The call only ends globally when the actual host explicitly triggers end-meeting OR the room becomes empty.
         if r_key in call_rooms:
             call_rooms[r_key].pop(websocket, None)
 
