@@ -35,7 +35,7 @@ from app.api.v1.governor import router as governor_router
 from app.api.v1.proposals import router as proposals_router
 
 app = FastAPI(
-    title=settings.PROJECT_NAME,
+    title="HeimoDESK API",
     version="1.0.0",
     description="SaaS Backend for Community Clubs",
 )
@@ -70,8 +70,12 @@ async def init_tables():
         pass
 
 
-# Explicit CORS configuration for chatup.fi and preview edge domains
+# Explicit CORS configuration for heimodesk.fi, heimodesk.com, legacy chatup.fi, and Vercel previews
 origins = [
+    "https://heimodesk.fi",
+    "https://www.heimodesk.fi",
+    "https://heimodesk.com",
+    "https://www.heimodesk.com",
     "https://chatup.fi",
     "https://www.chatup.fi",
     "http://localhost:5173",
@@ -116,7 +120,7 @@ app.include_router(proposals_router, prefix="/api/v1")
 
 @app.get("/")
 def read_root():
-    return {"message": "Welcome to ChatUp API Platform (Live on Cloud)"}
+    return {"message": "Welcome to HeimoDESK API Platform (Live on Cloud)"}
 
 
 @app.get("/health/db")
