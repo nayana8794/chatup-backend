@@ -558,7 +558,7 @@ async def get_my_digital_membership_card(
         return {
             "member_id": str(current_user.id),
             "full_name": current_user.full_name or "Club Member",
-            "email": current_user.email or "member@chatup.com",
+            "email": current_user.email or "member@heimodesk.fi",
             "phone_number": current_user.phone_number,
             "role": role_str,
             "club_name": club_name,

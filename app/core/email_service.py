@@ -1,4 +1,4 @@
-# chatup/backend/app/core/email_service.py (Updated with DB lookup)
+# chatup/backend/app/core/email_service.py
 import asyncio
 import html
 import logging
@@ -53,7 +53,7 @@ def _send_smtp_sync(cfg: dict, to_email: str, subject: str, text_body: str, html
     from_addr = cfg["smtp_from_email"] or cfg["smtp_user"]
     msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = f"ChatUp SaaS <{from_addr}>"
+    msg["From"] = f"HeimoDESK SaaS <{from_addr}>"
     msg["To"] = to_email
     msg.set_content(text_body)
     msg.add_alternative(html_body, subtype="html")
@@ -82,14 +82,15 @@ async def send_pilot_inquiry_email(
         return False
 
     cfg = await get_db_email_config(db)
+    portal_url = (settings.FRONTEND_URL or "https://www.heimodesk.fi").rstrip("/")
 
-    subject = f"New ChatUp Free Pilot Inquiry: {org_name}"
+    subject = f"New HeimoDESK Free Pilot Inquiry: {org_name}"
     plan_label = selected_plan or "Club Executive"
     district_label = country_district or "Not specified"
     phone_label = contact_phone or "Not provided"
 
     text_body = (
-        f"New Free Pilot Request Received on chatup.fi\n\n"
+        f"New Free Pilot Request Received on heimodesk.fi\n\n"
         f"Organization: {org_name}\n"
         f"Country / District: {district_label}\n"
         f"Contact Name: {contact_name}\n"
@@ -97,14 +98,14 @@ async def send_pilot_inquiry_email(
         f"Contact Phone: {phone_label}\n"
         f"Estimated Members: {estimated_members}\n"
         f"Selected Plan: {plan_label}\n\n"
-        f"Open Super Admin Console: https://chatup.fi\n"
+        f"Open Super Admin Console: {portal_url}\n"
     )
 
     html_body = f"""
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
         <div style="background: #002F6C; color: #ffffff; padding: 20px 24px;">
             <h2 style="margin: 0; font-size: 20px;">New Free Pilot Request</h2>
-            <p style="margin: 6px 0 0; color: #F2A900; font-weight: bold;">ChatUp Civic-OS • chatup.fi</p>
+            <p style="margin: 6px 0 0; color: #F2A900; font-weight: bold;">HeimoDESK Civic-OS • heimodesk.fi</p>
         </div>
         <div style="padding: 24px; color: #1e293b;">
             <p style="margin-top: 0;">A new association has requested a free pilot workspace:</p>
@@ -117,14 +118,14 @@ async def send_pilot_inquiry_email(
                 <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold;">Estimated Members</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">{estimated_members}</td></tr>
                 <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold;">Selected Plan</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">{html.escape(plan_label)}</td></tr>
             </table>
-            <a href="https://chatup.fi" style="display: inline-block; background: #002F6C; color: #ffffff; text-decoration: none; padding: 12px 20px; border-radius: 8px; font-weight: bold;">Open Super Admin Console</a>
+            <a href="{html.escape(portal_url)}" style="display: inline-block; background: #002F6C; color: #ffffff; text-decoration: none; padding: 12px 20px; border-radius: 8px; font-weight: bold;">Open Super Admin Console</a>
         </div>
     </div>
     """
 
     if cfg["resend_api_key"]:
         try:
-            from_addr = cfg["smtp_from_email"] or "ChatUp SaaS <noreply@chatup.fi>"
+            from_addr = cfg["smtp_from_email"] or "HeimoDESK SaaS <noreply@heimodesk.fi>"
             async with aiohttp.ClientSession() as session:
                 async with session.post(
                     "https://api.resend.com/emails",
