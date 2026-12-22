@@ -14,8 +14,10 @@ from fastapi import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+import aiohttp
 import jwt
 
+from app.core.config import settings
 from app.core.database import get_db, AsyncSessionLocal
 from app.core.deps import get_current_user
 from app.core.security import SECRET_KEY, ALGORITHM
@@ -121,6 +123,102 @@ def _pick_fallback_host(r_key: str, excluded_ws: Optional[WebSocket] = None) -> 
         if info.get("user_role") in CALL_HOST_ROLES:
             return info
     return candidates[0]
+
+
+@router.get("/ice-servers")
+async def get_webrtc_ice_servers(
+    _: User = Depends(get_current_user),
+):
+    """Returns dynamic STUN + TURN/TURNS (TCP/TLS 443) ICE servers for reliable VPN & NAT traversal."""
+    stun_servers = [
+        {"urls": "stun:stun.l.google.com:19302"},
+        {"urls": "stun:stun1.l.google.com:19302"},
+        {"urls": "stun:stun.cloudflare.com:3478"},
+    ]
+
+    # 1. Cloudflare Calls TURN (Recommended: 1,000 GB/month free, EU edge + TLS 443 for VPNs)
+    if settings.CLOUDFLARE_TURN_TOKEN_ID and settings.CLOUDFLARE_TURN_API_TOKEN:
+        try:
+            cf_url = (
+                f"https://rtc.live.cloudflare.com/v1/turn/keys/"
+                f"{settings.CLOUDFLARE_TURN_TOKEN_ID.strip()}/credentials/generate"
+            )
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    cf_url,
+                    headers={
+                        "Authorization": f"Bearer {settings.CLOUDFLARE_TURN_API_TOKEN.strip()}",
+                        "Content-Type": "application/json",
+                    },
+                    json={"ttl": 86400},
+                    timeout=aiohttp.ClientTimeout(total=4),
+                ) as resp:
+                    if 200 <= resp.status < 300:
+                        data = await resp.json()
+                        ice_list = data.get("iceServers")
+                        if isinstance(ice_list, dict):
+                            ice_list = [ice_list]
+                        if isinstance(ice_list, list) and len(ice_list) > 0:
+                            return {
+                                "iceServers": stun_servers + ice_list,
+                                "has_dedicated_turn": True,
+                            }
+        except Exception:
+            pass
+
+    # 2. Metered Dedicated TURN API
+    if settings.METERED_TURN_DOMAIN and settings.METERED_TURN_API_KEY:
+        try:
+            m_url = (
+                f"https://{settings.METERED_TURN_DOMAIN.strip()}/api/v1/turn/credentials"
+                f"?apiKey={settings.METERED_TURN_API_KEY.strip()}"
+            )
+            async with aiohttp.ClientSession() as session:
+                async with session.get(m_url, timeout=aiohttp.ClientTimeout(total=4)) as resp:
+                    if 200 <= resp.status < 300:
+                        ice_list = await resp.json()
+                        if isinstance(ice_list, list) and len(ice_list) > 0:
+                            return {
+                                "iceServers": stun_servers + ice_list,
+                                "has_dedicated_turn": True,
+                            }
+        except Exception:
+            pass
+
+    # 3. Custom Static TURN URLs (e.g. Coturn / Twilio / Xirsys)
+    if settings.TURN_URLS and settings.TURN_USERNAME and settings.TURN_CREDENTIAL:
+        url_list = [u.strip() for u in settings.TURN_URLS.split(",") if u.strip()]
+        if url_list:
+            return {
+                "iceServers": [
+                    *stun_servers,
+                    {
+                        "urls": url_list,
+                        "username": settings.TURN_USERNAME.strip(),
+                        "credential": settings.TURN_CREDENTIAL.strip(),
+                    },
+                ],
+                "has_dedicated_turn": True,
+            }
+
+    # 4. Fallback Public Relay (UDP + TCP + TLS 443 for VPN traversal)
+    return {
+        "iceServers": [
+            *stun_servers,
+            {
+                "urls": [
+                    "turn:openrelay.metered.ca:80",
+                    "turn:openrelay.metered.ca:80?transport=tcp",
+                    "turn:openrelay.metered.ca:443",
+                    "turn:openrelay.metered.ca:443?transport=tcp",
+                    "turns:openrelay.metered.ca:443?transport=tcp",
+                ],
+                "username": "openrelayproject",
+                "credential": "openrelayproject",
+            },
+        ],
+        "has_dedicated_turn": False,
+    }
 
 
 @router.get("/active", response_model=ActiveCallStatusResponse)
@@ -294,7 +392,6 @@ async def initiate_call(
             raise HTTPException(status_code=404, detail="Target user not found in your club")
         target_user_name = target_user.full_name
 
-    # Build or extend room metadata cleanly (supports ringing an absent member into an active room)
     if r_key not in call_room_meta:
         allowed_set: Optional[Set[str]] = None
         if is_direct and req.target_user_id:
@@ -348,10 +445,8 @@ async def initiate_call(
         "target_user_name": target_user_name,
     }
 
-    # 1. Real-time WebSocket Broadcast
     await manager.broadcast_to_tenant(tenant_id_str, payload)
 
-    # 2. Universal iOS / Android Web Push Dispatch
     call_url = f"/calling?room={req.room_id}&type={clean_call_type}&autoJoin=true"
 
     if is_direct and req.target_user_id:
@@ -569,7 +664,6 @@ async def webrtc_signaling_endpoint(
         call_rooms[r_key] = {}
         first_peer = True
 
-    # Evict any stale ghost socket for the same user AND notify peers so old frozen tiles are cleared
     stale_conns = [
         conn
         for conn, info in list(call_rooms[r_key].items())
@@ -595,7 +689,6 @@ async def webrtc_signaling_endpoint(
     if r_key in active_call_sessions:
         active_call_sessions[r_key]["answered_user_ids"].add(user_id_str)
 
-    # Automatic Host Reclaim: If the original host rejoins, restore host privileges automatically
     original_host_id = str(meta.get("original_host_id") or "").lower()
     reclaimed_host = False
     if original_host_id and user_id_str == original_host_id and str(meta.get("host_id") or "").lower() != original_host_id:
@@ -696,7 +789,6 @@ async def webrtc_signaling_endpoint(
             current_meta = call_room_meta.get(r_key, {})
             currently_host = _is_actual_host(current_meta, user_id_str)
 
-            # Only the ACTUAL active host can end the meeting for everyone
             if msg_type == "host-end-meeting":
                 if not currently_host:
                     continue
@@ -719,7 +811,6 @@ async def webrtc_signaling_endpoint(
                     )
                 break
 
-            # Host transfers host role to another active participant before leaving
             if msg_type == "host-transfer" and currently_host and target_uid_lower:
                 new_host_info = None
                 for info in call_rooms.get(r_key, {}).values():
@@ -773,7 +864,6 @@ async def webrtc_signaling_endpoint(
                             pass
                 continue
 
-            # Non-host member asks active host for screen share permission
             if msg_type == "request-screen-share":
                 active_host_uid = str(current_meta.get("host_id") or "").lower()
                 if active_host_uid and active_host_uid != user_id_str:
@@ -790,7 +880,6 @@ async def webrtc_signaling_endpoint(
                                 pass
                 continue
 
-            # Host grants screen share permission
             if msg_type == "host-grant-screen-share" and currently_host and target_uid_lower:
                 allowed_share = current_meta.setdefault("screen_share_allowed_ids", set())
                 allowed_share.add(target_uid_lower)
@@ -807,7 +896,6 @@ async def webrtc_signaling_endpoint(
                         pass
                 continue
 
-            # Host revokes screen share permission
             if msg_type == "host-revoke-screen-share" and currently_host and target_uid_lower:
                 if not _is_actual_host(current_meta, target_uid_lower):
                     allowed_share = current_meta.setdefault("screen_share_allowed_ids", set())
@@ -829,7 +917,6 @@ async def webrtc_signaling_endpoint(
                             pass
                 continue
 
-            # Server-side enforcement for screen-share-started
             if msg_type == "screen-share-started":
                 if not _can_user_share_screen(current_meta, user_id_str):
                     try:
